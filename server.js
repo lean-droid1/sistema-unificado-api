@@ -2208,6 +2208,16 @@ function tituloCat(n){
   if (t && t === t.toUpperCase()) t = t.charAt(0) + t.slice(1).toLowerCase();
   return t;
 }
+// Índice liviano de productos públicos (id, nombre, categoría): lo usa la web para mandar las direcciones
+// viejas de Empretienda (/categoria/producto) a la ficha nueva. Sin secciones con aprobación (mayorista).
+app.get('/api/productos/indice', async (req,res)=>{
+  try{
+    const restr = await seccionesRestringidas(req.tenantId);
+    const {rows}=await pool.query(`SELECT id, nombre, modelo, categoria, seccion_id FROM productos WHERE tenant_id=$1 AND visible=true${restr.length ? ' AND NOT (seccion_id = ANY($2::int[]))' : ''}`, restr.length ? [req.tenantId, restr] : [req.tenantId]);
+    res.set('Cache-Control', 'public, max-age=600');
+    res.json(rows);
+  }catch(e){ fallo(res,e); }
+});
 app.get('/api/categorias-info', async (req,res)=>{
   try{
     const restr = await seccionesRestringidas(req.tenantId);
