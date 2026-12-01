@@ -147,7 +147,7 @@ if (!SECRET) {
   console.error('JWT_SECRET no configurado - usando clave de desarrollo (solo local)');
 }
 const JWT_SECRET = SECRET || crypto.randomBytes(32).toString('hex');
-const { createCheckout, CheckoutError, cotizacionDolar } = require('./checkout');
+const { createCheckout, CheckoutError, cotizacionDolar, precioCliente } = require('./checkout');
 const checkout = createCheckout(pool);
 
 // Datos de usuario que nunca deben salir hacia el navegador
@@ -3184,6 +3184,26 @@ app.get('/api/bot/vendidos', botAuth, async (req, res) => {
       GROUP BY pr.sku ORDER BY unidades DESC LIMIT 500`, [t, dias]);
     res.json({ ok: true, dias, productos: rows });
   } catch (e) { fallo(res, e); }
+});
+// Precio que le corresponde a un cliente por cada producto. Lo usa el panel al AGREGAR productos a un pedido
+// (editar pedido, presupuesto, venta de mostrador) para que salgan con el mismo precio que en la web:
+// lista del cliente, oferta, revendedor y la mejor promo activa (misma regla que el checkout). Sin cliente: oferta + promo.
+app.post('/api/precios-cliente', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const b=req.body||{};
+    const ids=[...new Set((Array.isArray(b.producto_ids)?b.producto_ids:[]).map(x=>parseInt(x,10)).filter(x=>x>0))].slice(0,500);
+    if(!ids.length) return res.json({});
+    const uid=parseInt(b.usuario_id,10)>0 ? parseInt(b.usuario_id,10) : null;
+    const ctx=await checkout.contexto(pool, req.tenantId, uid);
+    const {rows}=await pool.query('SELECT id, seccion_id, categoria, precio_base, precio_oferta, moneda, es_preventa, preventa_descuento_pct FROM productos WHERE id = ANY($1::int[]) AND tenant_id=$2', [ids, req.tenantId]);
+    const out={};
+    for(const p of rows){
+      const sec=ctx.secciones[p.seccion_id];
+      const {precio, moneda}=precioCliente(p, { lista:ctx.lista, precioFijo:ctx.pf[p.id], promos:ctx.promos, user:ctx.user, seccionSlug:sec&&sec.slug });
+      out[p.id]={ precio:Math.round((Number(precio)||0)*100)/100, precio_base:Number(p.precio_base)||0, moneda };
+    }
+    res.json(out);
+  }catch(e){ fallo(res,e); }
 });
 app.get('/api/productos/buscar', optionalAuth, async (req,res)=>{ try{ const {q}=req.query; if(!q) return res.json([]); const toks=String(q).trim().split(/\s+/).filter(Boolean).slice(0,8); const campos=`(coalesce(p.nombre,'')||' '||coalesce(p.modelo,'')||' '||coalesce(p.categoria,'')||' '||coalesce(p.marca,'')||' '||coalesce(p.sku,'')||' '||coalesce(p.compatibilidad,'')||' '||coalesce(p.descripcion,''))`; const cond=[]; const params=[req.tenantId]; let pi=2; for(const tk of toks){ cond.push(`${SQL_SIN_ACENTOS(campos)} LIKE $${pi}`); params.push(tokenBusqueda(tk)); pi++; } const whereTok=cond.length?(' AND '+cond.join(' AND ')):''; const {rows}=await pool.query(`SELECT p.id,p.nombre,p.modelo,p.categoria,p.precio_base,p.precio_oferta,p.stock,p.imagen,p.sku,p.codigo_barras,p.seccion_id,p.permitir_sin_stock,p.es_digital,p.usa_variantes,${sqlDesde('p')},s.nombre as seccion_nombre,s.color as seccion_color FROM productos p LEFT JOIN secciones s ON p.seccion_id=s.id WHERE p.tenant_id=$1${whereTok}${esStaffReq(req)?'':' AND p.visible=true'} ORDER BY p.stock DESC NULLS LAST, p.nombre LIMIT 100`, params); res.json(esStaffReq(req) ? rows : (await sinRestringidas(req, rows, { conservarConAcceso: true })).map(limpiarProducto)); }catch(e){ fallo(res,e); } });
 // Buscar producto por código de barras/SKU exacto (para el escáner). Devuelve 1 producto.
