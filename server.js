@@ -428,6 +428,55 @@ function pctDescProveedor(cfg, { categoria, nombre, marca } = {}){
   return lim(cfg.defecto);
 }
 const costoConDescuento = (costoProv, pct) => Math.round(Number(costoProv) * (1 - pct / 100) * 100) / 100;
+// ── Precio en efectivo y por transferencia calculados desde el costo (regla de la categoría) ──
+// calculo 'limpio': el % queda limpio sobre el precio de venta (costo ÷ 0,80); 'sobre_costo': costo × 1,20.
+// Transferencia = efectivo + su %, con el mismo criterio. Cada precio se redondea al paso elegido (abajo/arriba/cercano).
+// El precio de lista del producto (precio_base) es el de transferencia; precio_eft es el de efectivo.
+function redondearPrecio(v, paso, modo){
+  if (!(paso > 0)) return Math.round(v);
+  const f = modo === 'arriba' ? Math.ceil : modo === 'cercano' ? Math.round : Math.floor;
+  return f(v / paso) * paso;
+}
+function preciosDesdeCosto(costo, r){
+  const c = Number(costo) || 0;
+  if (!(c > 0) || !r) return null;
+  const lim = (v) => Math.min(90, Math.max(0, Number(v) || 0)) / 100;
+  const sumar = (v, pct) => r.calculo === 'sobre_costo' ? v * (1 + pct) : v / (1 - pct);
+  const paso = Math.max(0, parseInt(r.redondeo, 10) || 0), modo = r.redondeo_modo || 'abajo';
+  let eft = redondearPrecio(sumar(c, lim(r.margen_efectivo)), paso, modo);
+  if (eft <= c) eft = redondearPrecio(sumar(c, lim(r.margen_efectivo)), paso, 'arriba'); // el redondeo nunca deja vender a pérdida
+  let transf = redondearPrecio(sumar(eft, lim(r.recargo_transf)), paso, modo);
+  if (lim(r.recargo_transf) > 0 && transf <= eft) transf = redondearPrecio(sumar(eft, lim(r.recargo_transf)), paso, 'arriba');
+  return { eft, transf };
+}
+const claveCatSrv = (c) => String(c || '').trim().replace(/\s+/g, ' ').toLowerCase();
+const SQL_CLAVE_CAT = "lower(regexp_replace(trim(COALESCE(categoria,'')), '\\s+', ' ', 'g'))";
+// Aplica las reglas de precio. Sin ids: todos los productos de categorías con regla (y limpia el precio en efectivo
+// de los que ya no tienen regla). Respeta los productos con precio manual, con variantes y los del bot (RXZ).
+async function aplicarReglaPrecios(tenantId, { ids } = {}){
+  const {rows:reglas} = await pool.query('SELECT categoria, margen_efectivo, recargo_transf, calculo, redondeo, redondeo_modo FROM categorias_meta WHERE tenant_id=$1 AND precio_auto=true', [tenantId]);
+  const mapa = {}; reglas.forEach(r => { mapa[claveCatSrv(r.categoria)] = r; });
+  const claves = Object.keys(mapa);
+  const base = `SELECT id, categoria, precio_original, precio_base, precio_eft FROM productos WHERE tenant_id=$1 AND NOT COALESCE(precio_manual,false) AND NOT COALESCE(usa_variantes,false) AND COALESCE(sku,'') NOT LIKE 'RXZ-%'`;
+  const {rows} = Array.isArray(ids)
+    ? await pool.query(base + ' AND id = ANY($2::int[])', [tenantId, ids.map(Number).filter(n => n > 0)])
+    : await pool.query(base + ` AND (${SQL_CLAVE_CAT} = ANY($2::text[]) OR precio_eft>0)`, [tenantId, claves]);
+  let n = 0;
+  for (const p of rows) {
+    const r = mapa[claveCatSrv(p.categoria)];
+    if (!r) {
+      if (Number(p.precio_eft) > 0) { await pool.query('UPDATE productos SET precio_eft=0 WHERE id=$1 AND tenant_id=$2', [p.id, tenantId]); n++; }
+      continue;
+    }
+    const pr = preciosDesdeCosto(p.precio_original, r);
+    if (!pr) continue;
+    if (Math.abs(pr.transf - Number(p.precio_base)) > 0.009 || Math.abs(pr.eft - Number(p.precio_eft)) > 0.009) {
+      await pool.query('UPDATE productos SET precio_base=$1, precio_eft=$2 WHERE id=$3 AND tenant_id=$4', [pr.transf, pr.eft, p.id, tenantId]);
+      n++;
+    }
+  }
+  return n;
+}
 async function recalcularCostosProveedor(tenantId){
   const cfg = await leerDescProveedor(tenantId);
   const {rows} = await pool.query('SELECT id,categoria,nombre,marca,costo_proveedor,precio_original FROM productos WHERE tenant_id=$1 AND costo_proveedor>0', [tenantId]);
@@ -795,6 +844,15 @@ async function migrate(){
     `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS saldo_devuelto BOOLEAN DEFAULT false`,
     `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS profe_pct_alumno NUMERIC(5,2)`,
     `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS profe_pct_profe NUMERIC(5,2)`,
+    // Regla de precio por categoría: efectivo y transferencia calculados desde el costo
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS precio_auto BOOLEAN DEFAULT false`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS margen_efectivo NUMERIC(6,2) DEFAULT 20`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS recargo_transf NUMERIC(6,2) DEFAULT 15`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS calculo VARCHAR(20) DEFAULT 'limpio'`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS redondeo INT DEFAULT 500`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS redondeo_modo VARCHAR(10) DEFAULT 'abajo'`,
+    `ALTER TABLE productos ADD COLUMN IF NOT EXISTS precio_eft NUMERIC(12,2) DEFAULT 0`,
+    `ALTER TABLE productos ADD COLUMN IF NOT EXISTS precio_manual BOOLEAN DEFAULT false`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_minimo INT DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS visible BOOLEAN DEFAULT true`,
@@ -2159,9 +2217,9 @@ app.get('/api/categorias/admin', authPerm('productos'), async (req,res)=>{
     const {rows:meta}=await pool.query('SELECT * FROM categorias_meta WHERE tenant_id=$1', [req.tenantId]).catch(()=>({rows:[]}));
     const metaMap={}; meta.forEach(m=>metaMap[m.categoria]=m);
     const catSet=new Set(cats.map(c=>c.categoria).filter(Boolean));
-    const result=cats.filter(c=>c.categoria).map(c=>({ nombre:c.categoria, cantidad:c.cantidad, orden:(metaMap[c.categoria]?.orden??999), visible:(metaMap[c.categoria]?.visible!==false), titulo:metaMap[c.categoria]?.titulo||'', descripcion:metaMap[c.categoria]?.descripcion||'', min_unidades:Number(metaMap[c.categoria]?.min_unidades)||0, min_unidad:metaMap[c.categoria]?.min_unidad||'' }));
+    const result=cats.filter(c=>c.categoria).map(c=>({ nombre:c.categoria, cantidad:c.cantidad, orden:(metaMap[c.categoria]?.orden??999), visible:(metaMap[c.categoria]?.visible!==false), titulo:metaMap[c.categoria]?.titulo||'', descripcion:metaMap[c.categoria]?.descripcion||'', min_unidades:Number(metaMap[c.categoria]?.min_unidades)||0, min_unidad:metaMap[c.categoria]?.min_unidad||'', ...reglaPrecioDe(metaMap[c.categoria]) }));
     // Categorías creadas manualmente (en meta) que todavía no tienen productos
-    meta.forEach(m=>{ if(!catSet.has(m.categoria)) result.push({ nombre:m.categoria, cantidad:0, orden:(m.orden??999), visible:(m.visible!==false), min_unidades:Number(m.min_unidades)||0, min_unidad:m.min_unidad||'' }); });
+    meta.forEach(m=>{ if(!catSet.has(m.categoria)) result.push({ nombre:m.categoria, cantidad:0, orden:(m.orden??999), visible:(m.visible!==false), min_unidades:Number(m.min_unidades)||0, min_unidad:m.min_unidad||'', ...reglaPrecioDe(m) }); });
     result.sort((a,b)=> a.orden-b.orden || a.nombre.localeCompare(b.nombre));
     res.json(result);
   }catch(e){ fallo(res,e); }
@@ -2262,6 +2320,37 @@ app.post('/api/categorias/minimo', authPerm('productos'), async (req,res)=>{
     await pool.query(`INSERT INTO categorias_meta (tenant_id, categoria, orden, visible, min_unidades, min_unidad) VALUES ($1,$2,999,true,$3,$4)
       ON CONFLICT (tenant_id, categoria) DO UPDATE SET min_unidades=$3, min_unidad=$4`, [req.tenantId, nombre, min, unidad]);
     res.json({ok:true, min_unidades:min, min_unidad:unidad});
+  }catch(e){ fallo(res,e); }
+});
+// Regla de precio de una categoría (efectivo / transferencia desde el costo). Al guardar, recalcula sus productos.
+const reglaPrecioDe = (m) => ({ precio_regla: {
+  activa: !!(m && m.precio_auto),
+  margen_efectivo: m && m.margen_efectivo != null ? Number(m.margen_efectivo) : 20,
+  recargo_transf: m && m.recargo_transf != null ? Number(m.recargo_transf) : 15,
+  calculo: (m && m.calculo) || 'limpio',
+  redondeo: m && m.redondeo != null ? Number(m.redondeo) : 500,
+  redondeo_modo: (m && m.redondeo_modo) || 'abajo',
+} });
+app.post('/api/categorias/precio-regla', authPerm('productos'), async (req,res)=>{
+  try{
+    const b = req.body || {};
+    const nombre = String(b.nombre || '').trim().slice(0, 200);
+    if (!nombre) return res.status(400).json({error:'Falta la categoría'});
+    const pct = (v, def) => { const n = parseFloat(String(v ?? '').replace(',', '.')); return Number.isFinite(n) ? Math.max(0, Math.min(90, Math.round(n * 100) / 100)) : def; };
+    const regla = {
+      activa: !!b.activa,
+      margen_efectivo: pct(b.margen_efectivo, 20),
+      recargo_transf: pct(b.recargo_transf, 15),
+      calculo: b.calculo === 'sobre_costo' ? 'sobre_costo' : 'limpio',
+      redondeo: [0, 10, 50, 100, 500, 1000].includes(parseInt(b.redondeo, 10)) ? parseInt(b.redondeo, 10) : 500,
+      redondeo_modo: ['abajo', 'arriba', 'cercano'].includes(b.redondeo_modo) ? b.redondeo_modo : 'abajo',
+    };
+    await pool.query(`INSERT INTO categorias_meta (tenant_id, categoria, orden, visible, precio_auto, margen_efectivo, recargo_transf, calculo, redondeo, redondeo_modo)
+      VALUES ($1,$2,999,true,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT (tenant_id, categoria) DO UPDATE SET precio_auto=$3, margen_efectivo=$4, recargo_transf=$5, calculo=$6, redondeo=$7, redondeo_modo=$8`,
+      [req.tenantId, nombre, regla.activa, regla.margen_efectivo, regla.recargo_transf, regla.calculo, regla.redondeo, regla.redondeo_modo]);
+    const actualizados = await aplicarReglaPrecios(req.tenantId);
+    res.json({ ok:true, regla, actualizados });
   }catch(e){ fallo(res,e); }
 });
 app.get('/api/categorias-minimos', async (req,res)=>{
@@ -2465,7 +2554,12 @@ app.post('/api/productos', authPerm('productos'), async (req,res)=>{
     const p=req.body;
     const {rows}=await pool.query(`INSERT INTO productos (tenant_id,seccion_id,categoria,modelo,nombre,precio_base,precio_original,stock,stock_minimo,imagen,notas,compatibilidad,descripcion,sku,tipo,moneda,precio_oferta,envio_gratis,visible,peso,alto,ancho,largo,permitir_sin_stock,es_digital,marca,es_preventa,preventa_precio,preventa_fecha,preventa_mostrar_fecha,preventa_descuento_pct,preventa_cupo,excluir_envio_gratis) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33) RETURNING *`,
       [req.tenantId, p.seccion_id, p.categoria||'', p.modelo||'', p.nombre||'', p.precio_base||0, p.precio_original||0, p.stock||0, p.stock_minimo||0, p.imagen||'', p.notas||'', p.compatibilidad||'', p.descripcion||'', p.sku||'', p.tipo||'fisico', p.moneda||'ARS', p.precio_oferta||0, p.envio_gratis||false, p.visible!==false, p.peso||0, p.alto||0, p.ancho||0, p.largo||0, p.permitir_sin_stock||false, p.es_digital||false, p.marca||'', p.es_preventa||false, p.preventa_precio||0, p.preventa_fecha||null, p.preventa_mostrar_fecha||false, p.preventa_descuento_pct||0, p.preventa_cupo||0, !!p.excluir_envio_gratis]);
-    res.json(rows[0]);
+    const nuevo=rows[0];
+    // Precio en efectivo manual y regla de precio de la categoría (efectivo/transferencia desde el costo)
+    if(p.precio_manual!==undefined || p.precio_eft!==undefined) await pool.query('UPDATE productos SET precio_manual=$1, precio_eft=$2 WHERE id=$3 AND tenant_id=$4', [!!p.precio_manual, Number(p.precio_eft)||0, nuevo.id, req.tenantId]);
+    await aplicarReglaPrecios(req.tenantId, { ids: [nuevo.id] });
+    const {rows:fr}=await pool.query('SELECT * FROM productos WHERE id=$1 AND tenant_id=$2', [nuevo.id, req.tenantId]);
+    res.json(fr[0] || nuevo);
   }catch(e){ fallo(res,e); }
 });
 app.post('/api/productos/:id/duplicar', authPerm('productos'), async (req,res)=>{
@@ -2531,7 +2625,7 @@ app.get('/api/productos/costo-sospechoso', authPermAlguno(['productos','stats'])
 app.put('/api/productos/:id', authPerm('productos'), async (req,res)=>{
   try{
     const p=req.body;
-    const fields=['seccion_id','categoria','modelo','nombre','precio_base','precio_original','stock','stock_minimo','imagen','notas','compatibilidad','descripcion','sku','codigo_barras','tipo','moneda','precio_oferta','envio_gratis','visible','peso','alto','ancho','largo','permitir_sin_stock','es_digital','marca','es_preventa','preventa_precio','preventa_fecha','preventa_mostrar_fecha','preventa_descuento_pct','preventa_cupo','preventa_reservado','excluir_envio_gratis'];
+    const fields=['seccion_id','categoria','modelo','nombre','precio_base','precio_original','stock','stock_minimo','imagen','notas','compatibilidad','descripcion','sku','codigo_barras','tipo','moneda','precio_oferta','envio_gratis','visible','peso','alto','ancho','largo','permitir_sin_stock','es_digital','marca','es_preventa','preventa_precio','preventa_fecha','preventa_mostrar_fecha','preventa_descuento_pct','preventa_cupo','preventa_reservado','excluir_envio_gratis','precio_eft','precio_manual'];
     const sets=[]; const params=[]; let pi=1;
     for(const f of fields){ if(p[f]!==undefined){ sets.push(`${f}=$${pi++}`); params.push(p[f]); } }
     if(!sets.length) return res.json({ok:true});
@@ -2547,6 +2641,8 @@ app.put('/api/productos/:id', authPerm('productos'), async (req,res)=>{
     // La galería manda: si el producto tiene fotos en la galería, la principal (primera) es la imagen visible.
     // Evita que un guardado con imagen vacía (en edición se oculta el recuadro viejo) borre la foto.
     await syncImagenPrincipal(req.params.id, req.tenantId);
+    // Si la categoría calcula los precios desde el costo, se recalculan (salvo precio manual)
+    await aplicarReglaPrecios(req.tenantId, { ids: [Number(req.params.id)] });
     const ventas_corregidas = p.aplicar_costo_ventas && Number(p.precio_original) > 0
       ? await aplicarCostoAVentas(pool, req.tenantId, [{ id: req.params.id, costo: p.precio_original }]) : 0;
     res.json({ok:true, ventas_corregidas});
@@ -2595,10 +2691,10 @@ app.post('/api/productos/bulk', authPerm('productos'), async (req,res)=>{
       if(nom){ const {rows}=await pool.query('SELECT id FROM productos WHERE LOWER(TRIM(nombre))=LOWER($1) AND tenant_id=$2 AND ($3::int IS NULL OR seccion_id=$3) LIMIT 1', [nom, t, sec]); if(rows[0]) return rows[0]; }
       return null;
     };
-    const insertar = (p) => pool.query(`INSERT INTO productos (tenant_id,seccion_id,categoria,modelo,nombre,precio_base,precio_oferta,precio_original,stock,imagen,sku,descripcion,compatibilidad,peso,alto,ancho,largo,visible,permitir_sin_stock,posicion)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$20,$18,$19)`,
+    const insertar = (p) => pool.query(`INSERT INTO productos (tenant_id,seccion_id,categoria,modelo,nombre,precio_base,precio_oferta,precio_original,stock,imagen,sku,descripcion,compatibilidad,peso,alto,ancho,largo,visible,permitir_sin_stock,posicion,marca)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$20,$18,$19,$21)`,
       [t, secDe(p) || secDefecto, S(p.categoria,200), S(p.modelo,200), S(p.nombre || p.modelo), N(p.precio_base), N(p.precio_oferta), N(p.precio_original), I(p.stock) ?? 0,
-       S(p.imagen,2000), S(p.sku,100), D(p.descripcion), S(p.compatibilidad,2000), N(p.peso), N(p.alto), N(p.ancho), N(p.largo), !!p.permitir_sin_stock, I(p.posicion) ?? 0, p.visible !== false]);
+       S(p.imagen,2000), S(p.sku,100), D(p.descripcion), S(p.compatibilidad,2000), N(p.peso), N(p.alto), N(p.ancho), N(p.largo), !!p.permitir_sin_stock, I(p.posicion) ?? 0, p.visible !== false, S(p.marca,100)]);
     const actualizar = (id, p) => pool.query(`UPDATE productos SET
         categoria=CASE WHEN $1<>'' THEN $1 ELSE categoria END, precio_base=$2, precio_oferta=$3,
         precio_original=CASE WHEN $4::numeric>0 THEN $4::numeric ELSE precio_original END,
@@ -2607,10 +2703,11 @@ app.post('/api/productos/bulk', authPerm('productos'), async (req,res)=>{
         posicion=COALESCE($7::int, posicion),
         permitir_sin_stock=COALESCE($8::boolean, permitir_sin_stock),
         peso=CASE WHEN $9::numeric>0 THEN $9::numeric ELSE peso END, alto=CASE WHEN $10::numeric>0 THEN $10::numeric ELSE alto END,
-        ancho=CASE WHEN $11::numeric>0 THEN $11::numeric ELSE ancho END, largo=CASE WHEN $12::numeric>0 THEN $12::numeric ELSE largo END
+        ancho=CASE WHEN $11::numeric>0 THEN $11::numeric ELSE ancho END, largo=CASE WHEN $12::numeric>0 THEN $12::numeric ELSE largo END,
+        marca=CASE WHEN $15<>'' THEN $15 ELSE marca END
       WHERE id=$13 AND tenant_id=$14`,
       [S(p.categoria,200), N(p.precio_base), N(p.precio_oferta), N(p.precio_original), I(p.stock), S(p.compatibilidad,2000), I(p.posicion),
-       (p.permitir_sin_stock===undefined || p.permitir_sin_stock===null) ? null : !!p.permitir_sin_stock, N(p.peso), N(p.alto), N(p.ancho), N(p.largo), id, t]);
+       (p.permitir_sin_stock===undefined || p.permitir_sin_stock===null) ? null : !!p.permitir_sin_stock, N(p.peso), N(p.alto), N(p.ancho), N(p.largo), id, t, S(p.marca,100)]);
     // Además, en el Excel de la tienda se pueden cambiar nombre, descripción, SKU y si se ve o no
     const extra = async (id, p) => {
       if(!idDe(p)) return;
@@ -2686,7 +2783,9 @@ app.post('/api/productos/bulk', authPerm('productos'), async (req,res)=>{
     }
     // Opcional: el costo nuevo también corrige las ventas ya hechas de esos productos
     const ventas_corregidas = req.body.aplicar_costo_ventas && costosNuevos.length ? await aplicarCostoAVentas(pool, t, costosNuevos) : 0;
-    res.json({ok:true, modo: modo || 'crear_actualizar', insertados, actualizados, saltados, errores, ventas_corregidas, primer_error: primerError || undefined});
+    // Categorías con regla de precio: efectivo y transferencia salen del costo importado
+    const precios_recalculados = await aplicarReglaPrecios(t).catch(() => 0);
+    res.json({ok:true, modo: modo || 'crear_actualizar', insertados, actualizados, saltados, errores, ventas_corregidas, precios_recalculados, primer_error: primerError || undefined});
   }catch(e){ fallo(res,e); }
 });
 app.delete('/api/categorias/:categoria', authPerm('productos'), async (req,res)=>{ try{ const {mover_a}=req.query; const destino = mover_a || 'Sin categoría'; const r=await pool.query('UPDATE productos SET categoria=$1 WHERE categoria=$2 AND tenant_id=$3', [destino, req.params.categoria, req.tenantId]); await pool.query('DELETE FROM categorias_meta WHERE categoria=$1 AND tenant_id=$2', [req.params.categoria, req.tenantId]).catch(()=>{}); res.json({ok:true, movidos:r.rowCount, destino}); }catch(e){ fallo(res,e); } });
@@ -3195,17 +3294,17 @@ app.post('/api/precios-cliente', authPerm('pedidos'), async (req,res)=>{
     if(!ids.length) return res.json({});
     const uid=parseInt(b.usuario_id,10)>0 ? parseInt(b.usuario_id,10) : null;
     const ctx=await checkout.contexto(pool, req.tenantId, uid);
-    const {rows}=await pool.query('SELECT id, seccion_id, categoria, precio_base, precio_oferta, moneda, es_preventa, preventa_descuento_pct FROM productos WHERE id = ANY($1::int[]) AND tenant_id=$2', [ids, req.tenantId]);
+    const {rows}=await pool.query('SELECT id, seccion_id, categoria, precio_base, precio_oferta, precio_eft, moneda, es_preventa, preventa_descuento_pct FROM productos WHERE id = ANY($1::int[]) AND tenant_id=$2', [ids, req.tenantId]);
     const out={};
     for(const p of rows){
       const sec=ctx.secciones[p.seccion_id];
       const {precio, moneda}=precioCliente(p, { lista:ctx.lista, precioFijo:ctx.pf[p.id], promos:ctx.promos, user:ctx.user, seccionSlug:sec&&sec.slug });
-      out[p.id]={ precio:Math.round((Number(precio)||0)*100)/100, precio_base:Number(p.precio_base)||0, moneda };
+      out[p.id]={ precio:Math.round((Number(precio)||0)*100)/100, precio_base:Number(p.precio_base)||0, precio_eft:Number(p.precio_eft)||0, moneda };
     }
     res.json(out);
   }catch(e){ fallo(res,e); }
 });
-app.get('/api/productos/buscar', optionalAuth, async (req,res)=>{ try{ const {q}=req.query; if(!q) return res.json([]); const toks=String(q).trim().split(/\s+/).filter(Boolean).slice(0,8); const campos=`(coalesce(p.nombre,'')||' '||coalesce(p.modelo,'')||' '||coalesce(p.categoria,'')||' '||coalesce(p.marca,'')||' '||coalesce(p.sku,'')||' '||coalesce(p.compatibilidad,'')||' '||coalesce(p.descripcion,''))`; const cond=[]; const params=[req.tenantId]; let pi=2; for(const tk of toks){ cond.push(`${SQL_SIN_ACENTOS(campos)} LIKE $${pi}`); params.push(tokenBusqueda(tk)); pi++; } const whereTok=cond.length?(' AND '+cond.join(' AND ')):''; const {rows}=await pool.query(`SELECT p.id,p.nombre,p.modelo,p.categoria,p.precio_base,p.precio_oferta,p.stock,p.imagen,p.sku,p.codigo_barras,p.seccion_id,p.permitir_sin_stock,p.es_digital,p.usa_variantes,${sqlDesde('p')},s.nombre as seccion_nombre,s.color as seccion_color FROM productos p LEFT JOIN secciones s ON p.seccion_id=s.id WHERE p.tenant_id=$1${whereTok}${esStaffReq(req)?'':' AND p.visible=true'} ORDER BY p.stock DESC NULLS LAST, p.nombre LIMIT 100`, params); res.json(esStaffReq(req) ? rows : (await sinRestringidas(req, rows, { conservarConAcceso: true })).map(limpiarProducto)); }catch(e){ fallo(res,e); } });
+app.get('/api/productos/buscar', optionalAuth, async (req,res)=>{ try{ const {q}=req.query; if(!q) return res.json([]); const toks=String(q).trim().split(/\s+/).filter(Boolean).slice(0,8); const campos=`(coalesce(p.nombre,'')||' '||coalesce(p.modelo,'')||' '||coalesce(p.categoria,'')||' '||coalesce(p.marca,'')||' '||coalesce(p.sku,'')||' '||coalesce(p.compatibilidad,'')||' '||coalesce(p.descripcion,''))`; const cond=[]; const params=[req.tenantId]; let pi=2; for(const tk of toks){ cond.push(`${SQL_SIN_ACENTOS(campos)} LIKE $${pi}`); params.push(tokenBusqueda(tk)); pi++; } const whereTok=cond.length?(' AND '+cond.join(' AND ')):''; const {rows}=await pool.query(`SELECT p.id,p.nombre,p.modelo,p.categoria,p.precio_base,p.precio_oferta,p.precio_eft,p.stock,p.imagen,p.sku,p.codigo_barras,p.seccion_id,p.permitir_sin_stock,p.es_digital,p.usa_variantes,${sqlDesde('p')},s.nombre as seccion_nombre,s.color as seccion_color FROM productos p LEFT JOIN secciones s ON p.seccion_id=s.id WHERE p.tenant_id=$1${whereTok}${esStaffReq(req)?'':' AND p.visible=true'} ORDER BY p.stock DESC NULLS LAST, p.nombre LIMIT 100`, params); res.json(esStaffReq(req) ? rows : (await sinRestringidas(req, rows, { conservarConAcceso: true })).map(limpiarProducto)); }catch(e){ fallo(res,e); } });
 // Buscar producto por código de barras/SKU exacto (para el escáner). Devuelve 1 producto.
 app.get('/api/productos/por-codigo/:codigo', optionalAuth, async (req,res)=>{
   try{
@@ -4605,7 +4704,7 @@ app.get('/api/busqueda-global', optionalAuth, async (req,res)=>{
     for(const sec of secciones){
       const params=[sec.id, req.tenantId]; let pi=3; const cond=[];
       for(const tk of toks){ cond.push(`${SQL_SIN_ACENTOS(campos)} LIKE $${pi}`); params.push(tokenBusqueda(tk)); pi++; }
-      const {rows}=await pool.query(`SELECT id,tenant_id,seccion_id,nombre,modelo,marca,categoria,precio_base,precio_oferta,moneda,imagen,stock,envio_gratis,excluir_envio_gratis,permitir_sin_stock,es_digital,usa_variantes,es_preventa,preventa_precio,preventa_descuento_pct,preventa_fecha,preventa_mostrar_fecha,preventa_cupo,preventa_reservado,created_at,${IMG2('productos')},${sqlDesde('productos')} FROM productos WHERE seccion_id=$1 AND tenant_id=$2 AND visible=true${cond.length?' AND '+cond.join(' AND '):''} ORDER BY stock DESC LIMIT 50`, params);
+      const {rows}=await pool.query(`SELECT id,tenant_id,seccion_id,nombre,modelo,marca,categoria,precio_base,precio_oferta,precio_eft,moneda,imagen,stock,envio_gratis,excluir_envio_gratis,permitir_sin_stock,es_digital,usa_variantes,es_preventa,preventa_precio,preventa_descuento_pct,preventa_fecha,preventa_mostrar_fecha,preventa_cupo,preventa_reservado,created_at,${IMG2('productos')},${sqlDesde('productos')} FROM productos WHERE seccion_id=$1 AND tenant_id=$2 AND visible=true${cond.length?' AND '+cond.join(' AND '):''} ORDER BY stock DESC LIMIT 50`, params);
       if(rows.length){ const hidePrice=sec.slug==='mayorista' && !req.user; resultados.push({seccion:sec, productos: hidePrice? rows.map(r=>({...r, precio_base:0, precio_oferta:0, precio_desde:null})) : rows}); }
     }
     res.json({resultados, total: resultados.reduce((s,r)=>s+r.productos.length,0)});

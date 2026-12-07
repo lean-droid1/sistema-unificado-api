@@ -154,6 +154,13 @@ function pctDescuentoPago(ctx, metodo, seccionId) {
   return Number.isFinite(pct) && pct > 0 ? Math.min(pct, 100) : 0;
 }
 
+// Pago en efectivo (medio activo para esa tienda cuyo nombre dice "efectivo" o "contado")
+function esPagoEfectivo(ctx, metodo, seccionId) {
+  const nombre = String(metodo || '').trim();
+  if (!nombre || !/efectivo|contado/i.test(nombre)) return false;
+  return (ctx.metodos || []).some(m => m.nombre === nombre && (m.seccion_id == null || String(m.seccion_id) === String(seccionId)));
+}
+
 // Mínimo por categoría: nombres comparados sin mayúsculas ni espacios de más
 const claveCat = (c) => String(c || '').trim().replace(/\s+/g, ' ').toLowerCase();
 function minimosCategoria(ctx, items) {
@@ -212,7 +219,7 @@ function createCheckout(pool) {
     const varIds = [...new Set(items.map(i => i.variante_id).filter(Boolean))];
     const { rows: prods } = await db.query(
       `SELECT id, seccion_id, nombre, modelo, categoria, imagen, precio_base, precio_oferta, moneda, stock, permitir_sin_stock, es_digital,
-              es_preventa, preventa_cupo, preventa_reservado, preventa_descuento_pct, envio_gratis, excluir_envio_gratis, visible, usa_variantes, peso, alto, ancho, largo
+              es_preventa, preventa_cupo, preventa_reservado, preventa_descuento_pct, envio_gratis, excluir_envio_gratis, visible, usa_variantes, precio_eft, peso, alto, ancho, largo
        FROM productos WHERE id = ANY($1::int[]) AND tenant_id=$2`, [ids, ctx.tenantId]);
     const prodMap = {}; prods.forEach(p => { prodMap[p.id] = p; });
     const varMap = {};
@@ -468,13 +475,26 @@ function createCheckout(pool) {
         } else comision = 0;
       }
       const pctPago = pctDescuentoPago(ctx, metodoPago, secId);
-      let descuentoPago = 0;
+      // Productos con precio propio en efectivo (regla de su categoría): pagando en efectivo van a ese precio
+      // y no llevan el % general por medio de pago (su precio de lista ya es el de transferencia).
+      const conEft = (i) => !i._preventa && !i.variante_id && num(i._prod && i._prod.precio_eft) > 0;
+      const pagaEft = esPagoEfectivo(ctx, metodoPago, secId);
+      let descuentoPago = 0, descuentoEft = 0, baseEft = 0;
       // El beneficio de alumno no se suma al descuento por medio de pago
-      if (pctPago > 0 && !(descAlumno > 0)) {
-        const baseElegible = round2(ars.filter(i => !i._preventa).reduce((s, i) => s + i.precio_unitario * i.cantidad, 0));
-        const base = Math.max(0, Math.min(baseElegible, subtotal - descuento));
-        descuentoPago = Math.round(base * pctPago / 100);
+      if (!(descAlumno > 0)) {
+        if (pctPago > 0) {
+          const baseElegible = round2(ars.filter(i => !i._preventa && !conEft(i)).reduce((s, i) => s + i.precio_unitario * i.cantidad, 0));
+          const base = Math.max(0, Math.min(baseElegible, subtotal - descuento));
+          descuentoPago = Math.round(base * pctPago / 100);
+        }
+        if (pagaEft) ars.filter(conEft).forEach(i => {
+          baseEft += i.precio_unitario * i.cantidad;
+          descuentoEft += Math.max(0, i.precio_unitario - num(i._prod.precio_eft)) * i.cantidad;
+        });
+        descuentoPago = round2(Math.min(descuentoPago + descuentoEft, Math.max(0, subtotal - descuento)));
       }
+      // % que se muestra: el del medio de pago, o el ahorro real cuando hay productos con precio en efectivo
+      const pctPagoMostrar = descuentoEft > 0 ? Math.round(descuentoPago / Math.max(1, (pctPago > 0 ? subtotal : baseEft)) * 100) : pctPago;
       let total = round2(Math.max(0, subtotal - descuento - descuentoPago) + costoEnvio);
       // Saldo a favor del profe: se descuenta del total (hasta lo que alcance)
       let saldoUsado = 0;
@@ -498,10 +518,10 @@ function createCheckout(pool) {
         seccion_id: secId, nombre: sec.nombre, slug: sec.slug,
         items: items.map(({ _prod, _var, peso, alto, ancho, largo, ...rest }) => rest),
         subtotal, subtotal_usdt: subtotalUsdt, descuento, cupon: cuponAplicado,
-        metodo_pago: metodoPago || null, descuento_pago: descuentoPago, descuento_pago_pct: descuentoPago > 0 ? pctPago : 0,
+        metodo_pago: metodoPago || null, descuento_pago: descuentoPago, descuento_pago_pct: descuentoPago > 0 ? pctPagoMostrar : 0, descuento_pago_eft: descuentoEft > 0,
         requiere_envio: requiereEnvio, envio: { ...envio, elegido, costo: costoEnvio, a_cotizar: !!(elegido && elegido.a_cotizar), a_coordinar: entregaTipo === 'envio' && requiereEnvio && !envio.opciones.length },
         total, compra_minima: min, compra_minima_usd: minUsd ? minBase : null, falta_minimo: faltaMinimo, minimos_categoria: minimosCat,
-        descuento_alumno: descAlumno, descuento_pago_bloqueado: pctPago > 0 && descAlumno > 0, saldo_usado: saldoUsado,
+        descuento_alumno: descAlumno, descuento_pago_bloqueado: (pctPago > 0 || (pagaEft && ars.some(conEft))) && descAlumno > 0, saldo_usado: saldoUsado,
         _profe: descAlumno > 0 ? { id: prof.id, tipo: prof.tipo, nuevo: prof.nuevo, vence: prof.vence, comision: Math.round(comision), descuento: descAlumno } : null,
         _saldo: saldoUsado > 0 ? { id: saldo.id, monto: saldoUsado } : null,
         _items: items,
