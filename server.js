@@ -2352,7 +2352,7 @@ app.post('/api/categorias/solo-retiro', authPerm('productos'), async (req,res)=>
 app.get('/api/categorias-retiro', async (req,res)=>{
   try{
     const {rows} = await pool.query('SELECT categoria, solo_retiro_texto FROM categorias_meta WHERE tenant_id=$1 AND solo_retiro=true', [req.tenantId]);
-    res.set('Cache-Control', 'public, max-age=120');
+    res.set('Cache-Control', 'no-cache'); // que un cambio en el panel se vea enseguida
     res.json(rows.map(r => ({ categoria: r.categoria, texto: r.solo_retiro_texto || TEXTO_RETIRO_DEF })));
   }catch(e){ fallo(res,e); }
 });
