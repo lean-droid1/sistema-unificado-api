@@ -185,6 +185,9 @@ function createCheckout(pool) {
     // Compra mínima por categoría (en unidades, sumando cualquier producto de la categoría)
     const { rows: mins } = await db.query('SELECT categoria, min_unidades, min_unidad FROM categorias_meta WHERE tenant_id=$1 AND min_unidades>1', [tenantId]).catch(() => ({ rows: [] }));
     const minCat = {}; mins.forEach(m => { minCat[claveCat(m.categoria)] = { categoria: m.categoria, minimo: Number(m.min_unidades), unidad: m.min_unidad || 'unidades' }; });
+    // Categorías que no se envían: solo retiro en el local
+    const { rows: rets } = await db.query('SELECT categoria FROM categorias_meta WHERE tenant_id=$1 AND solo_retiro=true', [tenantId]).catch(() => ({ rows: [] }));
+    const soloRetiro = new Set(rets.map(r => claveCat(r.categoria)));
     const user = u.rows[0] || null;
     let lista = null; const pf = {};
     if (user && user.lista_precio_id) {
@@ -200,7 +203,7 @@ function createCheckout(pool) {
     const esStaff = !!user && (user.rol === 'admin' || (user.rol === 'subadmin' && String(user.permisos || '').split(',').includes('pedidos')));
     // Tiendas con aprobación (mayorista): solo clientes autorizados o el equipo
     const accesoMayorista = !!user && user.activo !== false && (user.rol === 'admin' || user.rol === 'subadmin' || !!user.mayorista);
-    return { tenantId, user, lista, pf, promos: promos.rows, secciones, config, esStaff, accesoMayorista, metodos, minCat };
+    return { tenantId, user, lista, pf, promos: promos.rows, secciones, config, esStaff, accesoMayorista, metodos, minCat, soloRetiro };
   }
 
   // Normaliza los ítems que manda la web y les pone el precio del servidor
@@ -260,6 +263,7 @@ function createCheckout(pool) {
         precio_unitario: round2(precio), precio_base: num(p.precio_base), moneda,
         nombre_producto: p.nombre || p.modelo || '', categoria: p.categoria || '', modelo: p.modelo || '', imagen: p.imagen || '',
         seccion_id: p.seccion_id, envio_gratis: !!p.envio_gratis, excluir_envio_gratis: !!p.excluir_envio_gratis, es_digital: !!p.es_digital, _preventa: !!p.es_preventa,
+        solo_retiro: !p.es_digital && !!(ctx.soloRetiro && ctx.soloRetiro.has(claveCat(p.categoria))),
         peso: num(p.peso), alto: num(p.alto), ancho: num(p.ancho), largo: num(p.largo),
         _prod: p, _var: v,
       });
@@ -413,9 +417,10 @@ function createCheckout(pool) {
     }
     const avisos = opts.cotizacion ? [] : null;
     const preciados = await preciarItems(db, ctx, todos, { ...opts, avisos });
+    // Con envío, los productos de categorías "solo retiro" van en un grupo aparte de su tienda: su propio pedido, sin envío
     const porSec = new Map();
     for (const it of preciados) {
-      const k = it.seccion_id;
+      const k = entregaTipo === 'envio' && it.solo_retiro ? `${it.seccion_id}|retiro` : String(it.seccion_id);
       if (!porSec.has(k)) porSec.set(k, []);
       porSec.get(k).push(it);
     }
@@ -427,12 +432,16 @@ function createCheckout(pool) {
       : { codigo: prof.codigo, ok: false, error: prof.error, seccion_id: null, tipo: 'profe' };
     const saldo = body?.usar_saldo ? await saldoProfe(db, ctx) : null;
     let saldoRestante = saldo ? Math.max(0, saldo.saldo) : 0;
-    for (const [secId, items] of porSec) {
-      const sec = ctx.secciones[secId] || { id: secId, nombre: 'Tienda', slug: '', cp_origen: '1888' };
+    for (const [claveGrupo, items] of porSec) {
+      const secId = items[0].seccion_id;
+      const grupoRetiro = claveGrupo.endsWith('|retiro');
+      const entregaGrupo = grupoRetiro ? 'retiro' : entregaTipo;
+      const secReal = ctx.secciones[secId] || { id: secId, nombre: 'Tienda', slug: '', cp_origen: '1888' };
+      const sec = grupoRetiro ? { ...secReal, nombre: `${secReal.nombre} · Retiro en el local` } : secReal;
       const ars = items.filter(i => i.moneda === 'ARS');
       const subtotal = round2(ars.reduce((s, i) => s + i.precio_unitario * i.cantidad, 0));
       const subtotalUsdt = round2(items.filter(i => i.moneda !== 'ARS').reduce((s, i) => s + i.precio_unitario * i.cantidad, 0));
-      const requiereEnvio = items.some(i => !i.es_digital);
+      const requiereEnvio = !grupoRetiro && items.some(i => !i.es_digital);
       const metodoPago = metodoSec[String(secId)] || (body?.metodo_pago ? String(body.metodo_pago).slice(0, 100) : '');
       // Cupón: se aplica a la primera tienda donde sea válido (el de carrito abandonado, a todo el carrito)
       let descuento = 0, cuponAplicado = null, envioGratisCupon = false;
@@ -449,7 +458,7 @@ function createCheckout(pool) {
       if (requiereEnvio) {
         envio = await opcionesEnvio(db, ctx, sec, ars, subtotal, cp);
         if (envioGratisCupon) envio.opciones = envio.opciones.map(o => ({ ...o, costo: 0, gratis: true, a_cotizar: false }));
-        if (entregaTipo === 'envio') {
+        if (entregaGrupo === 'envio') {
           const pedido = envioElegido[String(secId)];
           const porNombre = envioElegido[`nombre:${secId}`];
           elegido = envio.opciones.find(o => o.id === pedido) || (porNombre ? envio.opciones.find(o => o.nombre === porNombre) : null) || null;
@@ -504,22 +513,22 @@ function createCheckout(pool) {
       const minBase = num(ctx.config[`compra_minima_${secId}`]);
       const sinCotizacion = minUsd && minBase > 0 && !(usd && usd.valor > 0);
       const min = minUsd ? (usd && usd.valor > 0 ? Math.round(minBase * usd.valor) : 0) : minBase;
-      if (sinCotizacion && (entregaTipo === 'envio' || ctx.config[`min_aplica_retiro_${secId}`] === 'true')) errores.push({ seccion_id: secId, tipo: 'minimo', mensaje: `${sec.nombre}: no pudimos obtener la cotización del dólar para controlar la compra mínima. Probá de nuevo en unos minutos.` });
-      const minAplica = min > 0 && (entregaTipo === 'envio' || ctx.config[`min_aplica_retiro_${secId}`] === 'true');
+      if (sinCotizacion && (entregaGrupo === 'envio' || ctx.config[`min_aplica_retiro_${secId}`] === 'true')) errores.push({ seccion_id: secId, tipo: 'minimo', mensaje: `${sec.nombre}: no pudimos obtener la cotización del dólar para controlar la compra mínima. Probá de nuevo en unos minutos.` });
+      const minAplica = min > 0 && (entregaGrupo === 'envio' || ctx.config[`min_aplica_retiro_${secId}`] === 'true');
       const faltaMinimo = minAplica && subtotal < min ? round2(min - subtotal) : 0;
       if (faltaMinimo > 0) errores.push({ seccion_id: secId, tipo: 'minimo', mensaje: minUsd
-        ? `${sec.nombre}: la compra mínima${entregaTipo === 'envio' ? ' para envío' : ''} es de USD ${minBase.toLocaleString('es-AR')} (hoy $${min.toLocaleString('es-AR')} al dólar de $${num(usd && usd.valor).toLocaleString('es-AR')}).`
-        : `${sec.nombre}: la compra mínima${entregaTipo === 'envio' ? ' para envío' : ''} es de $${min.toLocaleString('es-AR')}.` });
+        ? `${sec.nombre}: la compra mínima${entregaGrupo === 'envio' ? ' para envío' : ''} es de USD ${minBase.toLocaleString('es-AR')} (hoy $${min.toLocaleString('es-AR')} al dólar de $${num(usd && usd.valor).toLocaleString('es-AR')}).`
+        : `${sec.nombre}: la compra mínima${entregaGrupo === 'envio' ? ' para envío' : ''} es de $${min.toLocaleString('es-AR')}.` });
       // Mínimo por categoría: vale para envío y retiro; se cuentan las unidades de todos los productos de esa categoría
       const minimosCat = minimosCategoria(ctx, items);
       for (const m of minimosCat) if (m.faltan > 0) errores.push({ seccion_id: secId, tipo: 'minimo_categoria', categoria: m.categoria, mensaje: `${m.categoria}: la compra mínima es de ${m.minimo} ${m.unidad} (podés combinar productos de la categoría). Llevás ${m.cantidad}, sumá ${m.faltan} más.` });
-      if (entregaTipo === 'envio' && requiereEnvio && envio.opciones.length && !elegido) errores.push({ seccion_id: secId, tipo: 'envio', mensaje: `Elegí cómo querés recibir lo de ${sec.nombre}.` });
+      if (entregaGrupo === 'envio' && requiereEnvio && envio.opciones.length && !elegido) errores.push({ seccion_id: secId, tipo: 'envio', mensaje: `Elegí cómo querés recibir lo de ${sec.nombre}.` });
       resultado.push({
-        seccion_id: secId, nombre: sec.nombre, slug: sec.slug,
+        seccion_id: secId, nombre: sec.nombre, slug: sec.slug, solo_retiro: grupoRetiro,
         items: items.map(({ _prod, _var, peso, alto, ancho, largo, ...rest }) => rest),
         subtotal, subtotal_usdt: subtotalUsdt, descuento, cupon: cuponAplicado,
         metodo_pago: metodoPago || null, descuento_pago: descuentoPago, descuento_pago_pct: descuentoPago > 0 ? pctPagoMostrar : 0, descuento_pago_eft: descuentoEft > 0,
-        requiere_envio: requiereEnvio, envio: { ...envio, elegido, costo: costoEnvio, a_cotizar: !!(elegido && elegido.a_cotizar), a_coordinar: entregaTipo === 'envio' && requiereEnvio && !envio.opciones.length },
+        requiere_envio: requiereEnvio, envio: { ...envio, elegido, costo: costoEnvio, a_cotizar: !!(elegido && elegido.a_cotizar), a_coordinar: entregaGrupo === 'envio' && requiereEnvio && !envio.opciones.length },
         total, compra_minima: min, compra_minima_usd: minUsd ? minBase : null, falta_minimo: faltaMinimo, minimos_categoria: minimosCat,
         descuento_alumno: descAlumno, descuento_pago_bloqueado: (pctPago > 0 || (pagaEft && ars.some(conEft))) && descAlumno > 0, saldo_usado: saldoUsado,
         _profe: descAlumno > 0 ? { id: prof.id, tipo: prof.tipo, nuevo: prof.nuevo, vence: prof.vence, comision: Math.round(comision), descuento: descAlumno } : null,

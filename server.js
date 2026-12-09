@@ -853,6 +853,9 @@ async function migrate(){
     `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS redondeo_modo VARCHAR(10) DEFAULT 'abajo'`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS precio_eft NUMERIC(12,2) DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS precio_manual BOOLEAN DEFAULT false`,
+    // Categorías que no se envían (solo retiro en el local) + texto que ve el cliente
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS solo_retiro BOOLEAN DEFAULT false`,
+    `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS solo_retiro_texto TEXT`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_minimo INT DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS visible BOOLEAN DEFAULT true`,
@@ -2323,7 +2326,7 @@ app.post('/api/categorias/minimo', authPerm('productos'), async (req,res)=>{
   }catch(e){ fallo(res,e); }
 });
 // Regla de precio de una categoría (efectivo / transferencia desde el costo). Al guardar, recalcula sus productos.
-const reglaPrecioDe = (m) => ({ precio_regla: {
+const reglaPrecioDe = (m) => ({ solo_retiro: !!(m && m.solo_retiro), solo_retiro_texto: (m && m.solo_retiro_texto) || '', precio_regla: {
   activa: !!(m && m.precio_auto),
   margen_efectivo: m && m.margen_efectivo != null ? Number(m.margen_efectivo) : 20,
   recargo_transf: m && m.recargo_transf != null ? Number(m.recargo_transf) : 15,
@@ -2331,6 +2334,28 @@ const reglaPrecioDe = (m) => ({ precio_regla: {
   redondeo: m && m.redondeo != null ? Number(m.redondeo) : 500,
   redondeo_modo: (m && m.redondeo_modo) || 'abajo',
 } });
+// Solo retiro en el local por categoría: esos productos no se envían (el checkout los separa en un pedido de retiro)
+const TEXTO_RETIRO_DEF = 'Este producto no se envía por paquetería: es solo para retiro en el local.';
+app.post('/api/categorias/solo-retiro', authPerm('productos'), async (req,res)=>{
+  try{
+    const b = req.body || {};
+    const nombre = String(b.nombre || '').trim().slice(0, 200);
+    if (!nombre) return res.status(400).json({error:'Falta la categoría'});
+    const activo = !!b.activo;
+    const texto = String(b.texto || '').trim().slice(0, 300) || null;
+    await pool.query(`INSERT INTO categorias_meta (tenant_id, categoria, orden, visible, solo_retiro, solo_retiro_texto) VALUES ($1,$2,999,true,$3,$4)
+      ON CONFLICT (tenant_id, categoria) DO UPDATE SET solo_retiro=$3, solo_retiro_texto=$4`, [req.tenantId, nombre, activo, texto]);
+    res.json({ ok:true, solo_retiro: activo, solo_retiro_texto: texto || '' });
+  }catch(e){ fallo(res,e); }
+});
+// Público: categorías de solo retiro con su texto (la tienda lo muestra en tarjeta, ficha y carrito)
+app.get('/api/categorias-retiro', async (req,res)=>{
+  try{
+    const {rows} = await pool.query('SELECT categoria, solo_retiro_texto FROM categorias_meta WHERE tenant_id=$1 AND solo_retiro=true', [req.tenantId]);
+    res.set('Cache-Control', 'public, max-age=120');
+    res.json(rows.map(r => ({ categoria: r.categoria, texto: r.solo_retiro_texto || TEXTO_RETIRO_DEF })));
+  }catch(e){ fallo(res,e); }
+});
 app.post('/api/categorias/precio-regla', authPerm('productos'), async (req,res)=>{
   try{
     const b = req.body || {};
@@ -3939,7 +3964,7 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
       const itemsUsdt=s._items.filter(i=>(i.moneda||'ARS')!=='ARS');
       const envioPesosPendiente = entrega.tipo==='envio' && s.requiere_envio && !!(s.envio.a_cotizar || s.envio.a_coordinar);
       const conArs = itemsArs.length>0 || Number(s.total)>0 || !itemsUsdt.length || envioPesosPendiente;
-      const metodoEnvio = (entrega.tipo==='retiro' ? 'Retiro en el local' : (s.envio.elegido ? (s.envio.elegido.a_cotizar ? `${s.envio.elegido.nombre} (envío a cotizar)` : s.envio.elegido.nombre) : (s.requiere_envio ? 'A coordinar' : ''))).slice(0,100);
+      const metodoEnvio = ((entrega.tipo==='retiro' || s.solo_retiro) ? 'Retiro en el local' : (s.envio.elegido ? (s.envio.elegido.a_cotizar ? `${s.envio.elegido.nombre} (envío a cotizar)` : s.envio.elegido.nombre) : (s.requiere_envio ? 'A coordinar' : ''))).slice(0,100);
       const partes=[];
       if(conArs) partes.push({ moneda:'ARS', items:itemsArs, metodo:TXT(s.metodo_pago||ped.metodo_pago,100), cupon:s.cupon||'', subtotal:s.subtotal, descuento:round2srv((s.descuento||0)+(s.descuento_pago||0)), total:s.total, envio:s.envio.costo,
         notaPago: s.descuento_pago>0 ? `[Descuento ${s.descuento_pago_pct}% por pagar con ${s.metodo_pago}: -$${Number(s.descuento_pago).toLocaleString('es-AR')}]` : '',
@@ -3951,6 +3976,7 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
         if(pt.items.some(i=>i._preventa)) notas=`${notas} [RESERVA/PREVENTA — requiere seña]`.trim();
         if(pt.notaPago) notas=`${notas} ${pt.notaPago}`.trim();
         if(pt.notaSoloEnvio) notas=`${notas} ${pt.notaSoloEnvio}`.trim();
+        if(s.solo_retiro && entrega.tipo==='envio') notas=`${notas} [SOLO RETIRO EN EL LOCAL: estos productos no se envían; el resto de la compra va en otro pedido]`.trim();
         const {rows}=await client.query('INSERT INTO pedidos (tenant_id,usuario_id,seccion_id,tipo,metodo_pago,notas,cupon_codigo,subtotal,descuento,total,datos_envio,costo_envio,metodo_envio,cp_destino,is_test,datos_facturacion,estado_pago,es_reserva,moneda) VALUES ($17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$18,$19) RETURNING id',
           [req.user.id, s.seccion_id, 'pedido', pt.metodo, notas, pt.cupon, pt.subtotal, pt.descuento, pt.total, TXT(ped.datos_envio,8000), pt.envio, metodoEnvio, TXT(entrega.cp,20), staff ? !!b.is_test : false, TXT(ped.datos_facturacion,4000), 'impago', req.tenantId, pt.items.some(i=>i._preventa), pt.moneda]);
         await insertarItems(client, req.tenantId, rows[0].id, pt.items, true);
