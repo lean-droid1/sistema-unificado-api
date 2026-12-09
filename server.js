@@ -856,6 +856,10 @@ async function migrate(){
     // Categorías que no se envían (solo retiro en el local) + texto que ve el cliente
     `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS solo_retiro BOOLEAN DEFAULT false`,
     `ALTER TABLE categorias_meta ADD COLUMN IF NOT EXISTS solo_retiro_texto TEXT`,
+    // Reserva de retiro en el local: hasta cuándo se guarda (cuenta solo el horario de atención) y en qué quedó
+    `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS reserva_vence_at TIMESTAMPTZ`,
+    `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS reserva_estado VARCHAR(20)`,
+    `CREATE INDEX IF NOT EXISTS idx_pedidos_reserva ON pedidos (reserva_estado, reserva_vence_at) WHERE reserva_estado='activa'`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_minimo INT DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS visible BOOLEAN DEFAULT true`,
@@ -1450,6 +1454,99 @@ async function emailBienvenida(tenantId, email, nombre){
   </div>`;
   await _sendMail(email, `¡Bienvenido/a a ${tienda}!`, html, { fromName: tienda, replyTo: tiendaEmail || undefined });
 }
+// ── RESERVAS DE RETIRO EN EL LOCAL ──────────────────────────────────────────────────────────────
+// Los pedidos de retiro con productos "solo retiro" quedan reservados X horas de atención del local.
+// Si no se retiran (ni se pagan) a tiempo, se cancelan solos, el stock vuelve a la venta y se avisa al cliente por mail.
+const TZ_LOCAL_MIN = -180; // Argentina: UTC-3, sin horario de verano
+const relojLocal = (d) => new Date(d.getTime() + TZ_LOCAL_MIN * 60000); // campos UTC = hora del local
+const desdeLocal = (y, m, d, hh, mi) => new Date(Date.UTC(y, m, d, hh, mi) - TZ_LOCAL_MIN * 60000);
+const fechaLocal = (d) => { const L = relojLocal(d); return `${L.getUTCFullYear()}-${String(L.getUTCMonth() + 1).padStart(2, '0')}-${String(L.getUTCDate()).padStart(2, '0')}`; };
+const fmtFechaHoraAR = (d) => new Date(d).toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) + ' hs';
+// Horario: { "0".."6" (domingo=0): [["09:00","13:00"],["16:00","20:00"]] }
+function leerHorarioLocal(txt){
+  try{ const h = JSON.parse(txt || ''); if(!h || typeof h !== 'object') return null; return Object.values(h).some(f => Array.isArray(f) && f.length) ? h : null; }catch(e){ return null; }
+}
+// Suma minutos contando solo el horario de atención (y salteando el día marcado como cerrado). Sin horario: de corrido.
+function sumarMinutosHabiles(desde, minutos, horario, cerradoFecha){
+  if(!horario) return new Date(desde.getTime() + minutos * 60000);
+  let resta = minutos, cur = new Date(desde);
+  for(let dia = 0; dia < 21 && resta > 0; dia++){
+    const L = relojLocal(cur);
+    const y = L.getUTCFullYear(), m = L.getUTCMonth(), d = L.getUTCDate();
+    const franjas = cerradoFecha && cerradoFecha === fechaLocal(cur) ? [] : (horario[String(L.getUTCDay())] || []);
+    for(const fr of [...franjas].sort()){
+      const [ah, am] = String(fr && fr[0] || '').split(':').map(Number), [bh, bm] = String(fr && fr[1] || '').split(':').map(Number);
+      if(![ah, am, bh, bm].every(Number.isFinite)) continue;
+      const ini = desdeLocal(y, m, d, ah, am), fin = desdeLocal(y, m, d, bh, bm);
+      const arranque = cur > ini ? cur : ini;
+      if(arranque >= fin) continue;
+      const disp = (fin - arranque) / 60000;
+      if(disp >= resta) return new Date(arranque.getTime() + resta * 60000);
+      resta -= disp; cur = fin;
+    }
+    cur = desdeLocal(y, m, d + 1, 0, 0);
+  }
+  return new Date(desde.getTime() + minutos * 60000); // horario sin franjas válidas: de corrido
+}
+async function cfgReservas(tenantId){
+  const {rows} = await pool.query("SELECT clave, valor FROM configuracion WHERE tenant_id=$1 AND clave IN ('reserva_activa','reserva_horas','reserva_max_activas','horario_local','local_cerrado_fecha')", [tenantId]).catch(() => ({rows: []}));
+  const c = {}; rows.forEach(r => { c[r.clave] = r.valor; });
+  const horas = parseFloat(String(c.reserva_horas || '').replace(',', '.'));
+  return {
+    activa: c.reserva_activa !== 'false',
+    minutos: Math.round((Number.isFinite(horas) && horas > 0 ? Math.min(horas, 72) : 2) * 60),
+    maxActivas: Math.max(0, parseInt(c.reserva_max_activas, 10) || 2),
+    horario: leerHorarioLocal(c.horario_local),
+    cerradoFecha: c.local_cerrado_fecha || '',
+  };
+}
+// Reserva "viva": activa, no pagada, no entregada ni cancelada
+const SQL_RESERVA_VIVA = "reserva_estado='activa' AND LOWER(COALESCE(estado,'')) NOT IN ('cancelado','anulado','rechazado','entregado') AND COALESCE(estado_pago,'') NOT IN ('pagado','senado')";
+async function emailReservaCliente(tenantId, pedidoId, tipo){
+  try{
+    const {rows} = await pool.query('SELECT p.*, u.email AS u_email FROM pedidos p LEFT JOIN usuarios u ON u.id=p.usuario_id WHERE p.id=$1 AND p.tenant_id=$2', [pedidoId, tenantId]);
+    const p = rows[0]; if(!p) return;
+    let email = ''; try{ const df = typeof p.datos_facturacion === 'string' ? JSON.parse(p.datos_facturacion) : p.datos_facturacion; email = (df && (df.email || df.mail)) || ''; }catch(e){}
+    email = email || p.u_email; if(!email) return;
+    const {tienda, baseUrl, email: tiendaEmail} = await _tiendaInfo(tenantId);
+    const num = String(p.id).padStart(4, '0');
+    const html = tipo === 'vencida'
+      ? `<div style="font-family:system-ui,sans-serif;max-width:520px;margin:0 auto"><h2>Tu reserva #${num} venció</h2><p>No pasaste a retirar tu pedido a tiempo, así que se canceló y los productos volvieron a la venta.</p><p>Si todavía lo querés, podés volver a comprarlo en la web (mientras quede stock).</p>${baseUrl ? `<p><a href="${baseUrl}" style="background:#16a34a;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none">Ir a la tienda</a></p>` : ''}<p style="color:#888;font-size:12px">${escMail(tienda)}</p></div>`
+      : `<div style="font-family:system-ui,sans-serif;max-width:520px;margin:0 auto"><h2>Tu reserva #${num} tiene más tiempo</h2><p>Te guardamos el pedido hasta el <b>${escMail(fmtFechaHoraAR(p.reserva_vence_at))}</b>.</p><p style="color:#888;font-size:12px">${escMail(tienda)}</p></div>`;
+    await _sendMail(email, tipo === 'vencida' ? `Tu reserva #${num} en ${tienda} venció` : `Tu reserva #${num} en ${tienda}: nuevo horario`, html, { fromName: tienda, replyTo: tiendaEmail || undefined });
+  }catch(e){ console.log('[reserva-mail] exc:', e.message); }
+}
+// Vence una reserva: cancela el pedido, devuelve el stock y avisa al cliente. Devuelve true si la venció.
+async function vencerReserva(tenantId, pedidoId){
+  const client = await pool.connect();
+  try{
+    await client.query('BEGIN');
+    const {rows} = await client.query(`SELECT id FROM pedidos WHERE id=$1 AND tenant_id=$2 AND tipo='pedido' AND ${SQL_RESERVA_VIVA} AND reserva_vence_at < NOW() FOR UPDATE`, [pedidoId, tenantId]);
+    if(!rows.length){ await client.query('ROLLBACK'); return false; }
+    const {rows: items} = await client.query('SELECT producto_id, variante_id, cantidad FROM pedido_items WHERE pedido_id=$1 AND tenant_id=$2', [pedidoId, tenantId]);
+    for(const it of items){
+      const q = Math.max(0, parseInt(it.cantidad, 10) || 0);
+      if(!q || !it.producto_id) continue;
+      if(it.variante_id){ await client.query('UPDATE variantes SET stock=GREATEST(0, stock + $1) WHERE id=$2 AND tenant_id=$3', [q, it.variante_id, tenantId]); continue; }
+      const {rows: pr} = await client.query('SELECT permitir_sin_stock, es_digital, es_preventa FROM productos WHERE id=$1 AND tenant_id=$2', [it.producto_id, tenantId]);
+      if(!pr[0]) continue;
+      if(pr[0].es_preventa) await client.query('UPDATE productos SET preventa_reservado=GREATEST(0, COALESCE(preventa_reservado,0) - $1) WHERE id=$2 AND tenant_id=$3', [q, it.producto_id, tenantId]);
+      else if(!pr[0].permitir_sin_stock && !pr[0].es_digital) await client.query('UPDATE productos SET stock=GREATEST(0, stock + $1) WHERE id=$2 AND tenant_id=$3', [q, it.producto_id, tenantId]);
+    }
+    await client.query("DELETE FROM cuenta_corriente WHERE pedido_id=$1 AND tipo='cargo' AND tenant_id=$2", [pedidoId, tenantId]);
+    const nota = `[Reserva vencida ${fmtFechaHoraAR(new Date())}: no se retiró a tiempo; se canceló sola y el stock volvió a la venta]`;
+    await client.query("UPDATE pedidos SET estado='cancelado', reserva_estado='vencida', notas=TRIM(COALESCE(notas,'') || ' ' || $3) WHERE id=$1 AND tenant_id=$2", [pedidoId, tenantId, nota]);
+    await client.query('COMMIT');
+  }catch(e){ await client.query('ROLLBACK').catch(() => {}); throw e; }
+  finally{ client.release(); }
+  emailReservaCliente(tenantId, pedidoId, 'vencida').catch(() => {});
+  return true;
+}
+// Cada minuto: vence las reservas cuyo plazo ya pasó (todas las tiendas)
+async function vencerReservas(){
+  const {rows} = await pool.query(`SELECT id, tenant_id FROM pedidos WHERE tipo='pedido' AND ${SQL_RESERVA_VIVA} AND reserva_vence_at < NOW() ORDER BY reserva_vence_at LIMIT 50`).catch(() => ({rows: []}));
+  for(const r of rows){ try{ if(await vencerReserva(r.tenant_id, r.id)) console.log(`[reservas] vencida #${r.id} (tenant ${r.tenant_id})`); }catch(e){ console.log('[reservas] error', r.id, e.message); } }
+}
 async function emailCompraCliente(tenantId, pedidos, comprador){
   try{
     if(!pedidos || !pedidos.length) return;
@@ -1465,6 +1562,7 @@ async function emailCompraCliente(tenantId, pedidos, comprador){
       const num=String(p.id).padStart(4,'0');
       const envio=Number(p.costo_envio||0)>0 ? `<tr><td style="padding:8px 12px;color:#666">Envío</td><td style="padding:8px 12px;text-align:right;color:#666">${montoMail(p.costo_envio, p.moneda)}</td></tr>` : '';
       const desc=Number(p.descuento||0)>0 ? `<tr><td style="padding:8px 12px;color:#16a34a">Descuento</td><td style="padding:8px 12px;text-align:right;color:#16a34a">-${montoMail(p.descuento, p.moneda)}</td></tr>` : '';
+      if(p.reserva_vence_at && p.reserva_estado==='activa') bloques+=`<div style="margin-top:14px;padding:10px 12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb"><b>Pedido #${num}: retiro en el local.</b> Te lo guardamos hasta el <b>${escMail(fmtFechaHoraAR(p.reserva_vence_at))}</b>. Si no pasás a retirarlo, el pedido se cancela solo y los productos vuelven a la venta.</div>`;
       bloques+=`<div style="margin-top:14px"><div style="font-weight:700;margin-bottom:6px">Pedido #${num}${hayUsdt&&hayArs?` · a pagar ${etiquetaMonedaMail(p.moneda)}`:''}</div><table style="width:100%;border-collapse:collapse">${filas}${desc}${envio}<tr><td style="padding:8px 12px;font-weight:700">Total</td><td style="padding:8px 12px;text-align:right;font-weight:700">${montoMail(p.total, p.moneda)}</td></tr></table></div>`;
     }
     const totalesHtml = hayUsdt&&hayArs
@@ -3951,6 +4049,14 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
     if(!cot.secciones.length) throw new CheckoutError('El carrito está vacío');
     if(cot.errores.length) throw new CheckoutError(cot.errores[0].mensaje);
     if(cuponCodigo && cot.cupon && !cot.cupon.ok) throw new CheckoutError(cot.cupon.error || 'Cupón no válido');
+    // Reserva: los pedidos de retiro con productos "solo retiro" se guardan X horas de atención del local
+    const cfgRes = await cfgReservas(req.tenantId);
+    const esReserva = (s) => cfgRes.activa && (s.solo_retiro || (entrega.tipo==='retiro' && (s._items||[]).some(i=>i.solo_retiro)));
+    const venceReserva = cot.secciones.some(esReserva) ? sumarMinutosHabiles(new Date(), cfgRes.minutos, cfgRes.horario, cfgRes.cerradoFecha) : null;
+    if(venceReserva && !staff && cfgRes.maxActivas > 0){
+      const {rows:act}=await pool.query(`SELECT COUNT(*)::int AS n FROM pedidos WHERE tenant_id=$1 AND usuario_id=$2 AND tipo='pedido' AND ${SQL_RESERVA_VIVA}`, [req.tenantId, req.user.id]);
+      if(act[0].n >= cfgRes.maxActivas) throw new CheckoutError(act[0].n===1 ? 'Ya tenés una reserva para retirar en el local. Retirala o esperá a que venza para reservar otra.' : `Ya tenés ${act[0].n} reservas para retirar en el local. Retiralas o esperá a que venzan para reservar otra.`);
+    }
     client=await pool.connect();
     await client.query('BEGIN');
     // Stock de todo el carrito junto (bloquea los productos en orden de id: sin cruces con otras compras o ediciones)
@@ -3988,6 +4094,7 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
         await client.query('UPDATE pedidos SET pedido_vinculado=$2 WHERE id=$1', [deEstaCompra[0], deEstaCompra[1]]);
         await client.query('UPDATE pedidos SET pedido_vinculado=$2 WHERE id=$1', [deEstaCompra[1], deEstaCompra[0]]);
       }
+      if(venceReserva && esReserva(s) && deEstaCompra.length) await client.query("UPDATE pedidos SET reserva_vence_at=$1, reserva_estado='activa' WHERE id = ANY($2::int[])", [venceReserva, deEstaCompra]);
       for(const id of deEstaCompra){
         const {rows:fin}=await client.query('SELECT * FROM pedidos WHERE id=$1', [id]);
         creados.push(fin[0]);
@@ -4007,6 +4114,34 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
     res.json({ok:true, pedidos: creados, totales: cot.totales});
   }catch(e){ if(client) await client.query('ROLLBACK').catch(()=>{}); errorPedido(res, e); }
   finally{ if(client) client.release(); }
+});
+
+// Reserva de retiro (panel): extender X minutos de atención, quitar el límite de tiempo o marcar como retirado
+app.post('/api/pedidos/:id/reserva', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const id=parseInt(req.params.id,10); const accion=String((req.body||{}).accion||'');
+    const {rows}=await pool.query('SELECT id, reserva_estado, reserva_vence_at, estado FROM pedidos WHERE id=$1 AND tenant_id=$2', [id, req.tenantId]);
+    const p=rows[0]; if(!p) return res.status(404).json({error:'Pedido no encontrado'});
+    if(accion==='extender'){
+      if(p.reserva_estado!=='activa') return res.status(400).json({error:'Este pedido no tiene una reserva activa'});
+      const minutos=Math.max(15, Math.min(72*60, parseInt((req.body||{}).minutos,10)||60));
+      const cfg=await cfgReservas(req.tenantId);
+      const base=p.reserva_vence_at && new Date(p.reserva_vence_at)>new Date() ? new Date(p.reserva_vence_at) : new Date();
+      const vence=sumarMinutosHabiles(base, minutos, cfg.horario, cfg.cerradoFecha);
+      await pool.query('UPDATE pedidos SET reserva_vence_at=$1 WHERE id=$2 AND tenant_id=$3', [vence, id, req.tenantId]);
+      if((req.body||{}).avisar) emailReservaCliente(req.tenantId, id, 'extendida').catch(()=>{});
+      return res.json({ok:true, reserva_estado:'activa', reserva_vence_at:vence});
+    }
+    if(accion==='sin_limite'){
+      await pool.query("UPDATE pedidos SET reserva_estado='sin_limite' WHERE id=$1 AND tenant_id=$2 AND reserva_estado='activa'", [id, req.tenantId]);
+      return res.json({ok:true, reserva_estado:'sin_limite'});
+    }
+    if(accion==='retirado'){
+      await pool.query("UPDATE pedidos SET reserva_estado='retirada', estado='entregado' WHERE id=$1 AND tenant_id=$2 AND LOWER(COALESCE(estado,'')) NOT IN ('cancelado','anulado','rechazado')", [id, req.tenantId]);
+      return res.json({ok:true, reserva_estado:'retirada', estado:'entregado'});
+    }
+    res.status(400).json({error:'Acción no válida'});
+  }catch(e){ fallo(res,e); }
 });
 
 // Carrito abandonado → recuperado cuando el cliente compra. Si se lo contactó, cuenta como recuperado por contacto.
@@ -4939,4 +5074,4 @@ app.use((err, req, res, next) => {
   if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) return res.status(400).json({ error: err.type === 'entity.too.large' ? 'Los datos enviados son demasiado grandes.' : 'Los datos enviados no tienen un formato válido.' });
   fallo(res, err);
 });
-migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
+migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); setTimeout(()=>vencerReservas().catch(()=>{}), 20000); setInterval(()=>vencerReservas().catch(()=>{}), 60000); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
