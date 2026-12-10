@@ -225,6 +225,8 @@ function createCheckout(pool) {
               es_preventa, preventa_cupo, preventa_reservado, preventa_descuento_pct, envio_gratis, excluir_envio_gratis, visible, usa_variantes, precio_eft, peso, alto, ancho, largo
        FROM productos WHERE id = ANY($1::int[]) AND tenant_id=$2`, [ids, ctx.tenantId]);
     const prodMap = {}; prods.forEach(p => { prodMap[p.id] = p; });
+    // Lo que está apartado en el mostrador (o con prioridad para otro cliente de la lista de espera) no se puede comprar
+    const apart = await apartadosActivos(db, ctx.tenantId, ids, { clienteId: ctx.user ? ctx.user.id : null });
     const varMap = {};
     if (varIds.length) {
       const { rows: vs } = await db.query('SELECT id, producto_id, nombre, valor, precio, precio_oferta, precio_extra, moneda, stock, combinacion FROM variantes WHERE id = ANY($1::int[]) AND tenant_id=$2', [varIds, ctx.tenantId]);
@@ -248,10 +250,13 @@ function createCheckout(pool) {
       // Stock (mismo criterio que al crear el pedido): al cotizar se avisa y se ajusta la cantidad
       const secS = ctx.secciones[p.seccion_id] || {};
       const sinLimite = v || p.es_preventa || p.permitir_sin_stock || p.es_digital || secS.permitir_sin_stock || secS.ignorar_stock;
-      if (avisos && !sinLimite && num(p.stock) < i.cantidad) {
-        if (num(p.stock) <= 0) { avisos.push({ producto_id: p.id, variante_id: null, tipo: 'sin_stock', disponible: 0, mensaje: `"${p.nombre || p.modelo}" se quedó sin stock.` }); continue; }
-        avisos.push({ producto_id: p.id, variante_id: null, tipo: 'stock', disponible: num(p.stock), mensaje: `"${p.nombre || p.modelo}": solo quedan ${num(p.stock)}, ajustamos la cantidad.` });
-        i.cantidad = num(p.stock);
+      const enPrueba = sinLimite ? 0 : Math.min(num(p.stock), apart[p.id] || 0);
+      const disp = num(p.stock) - enPrueba;
+      if (avisos && !sinLimite && disp < i.cantidad) {
+        if (disp <= 0 && enPrueba > 0) { avisos.push({ producto_id: p.id, variante_id: null, tipo: 'apartado', disponible: 0, mensaje: `"${p.nombre || p.modelo}" lo están probando ahora en el local. Si no se lo llevan se libera: podés pedir que te avisemos desde el producto.` }); continue; }
+        if (disp <= 0) { avisos.push({ producto_id: p.id, variante_id: null, tipo: 'sin_stock', disponible: 0, mensaje: `"${p.nombre || p.modelo}" se quedó sin stock.` }); continue; }
+        avisos.push({ producto_id: p.id, variante_id: null, tipo: 'stock', disponible: disp, mensaje: `"${p.nombre || p.modelo}": solo quedan ${disp}, ajustamos la cantidad.` });
+        i.cantidad = disp;
       }
       const sec = ctx.secciones[p.seccion_id];
       const { precio, moneda } = precioCliente(p, {
@@ -563,4 +568,17 @@ function createCheckout(pool) {
   return { contexto, preciarItems, cotizarCarrito, evaluarCupon, evaluarProfe, saldoProfe, publico, CheckoutError };
 }
 
-module.exports = { createCheckout, precioCliente, aplicarPromo, CheckoutError, PROVEEDORES_ENVIO, cotizacionDolar };
+// Unidades apartadas (mostrador del local o prioridad de lista de espera) que todavía no vencieron.
+// No cuenta lo que apartó el mismo vendedor (staffId) ni la prioridad que se le dio a este cliente (clienteId).
+async function apartadosActivos(db, tenantId, ids, { staffId = null, clienteId = null, soloMostrador = false } = {}) {
+  const { rows } = await db.query(`SELECT a.producto_id, SUM(a.cantidad)::int AS q FROM apartados a
+    WHERE a.tenant_id=$1 AND a.estado='activo' AND a.vence_at > NOW() AND ($2::int[] IS NULL OR a.producto_id = ANY($2::int[]))
+      AND NOT (a.tipo='mostrador' AND $3::int IS NOT NULL AND a.usuario_id=$3)
+      AND ($5::bool = false OR a.tipo='mostrador')
+      AND NOT (a.tipo='espera' AND $4::int IS NOT NULL AND (a.cliente_usuario_id=$4 OR EXISTS (SELECT 1 FROM usuarios u WHERE u.id=$4 AND u.tenant_id=$1
+            AND ((COALESCE(a.cliente_email,'')<>'' AND LOWER(u.email)=LOWER(a.cliente_email))
+              OR (COALESCE(a.cliente_tel,'')<>'' AND RIGHT(REGEXP_REPLACE(COALESCE(u.telefono,''),'\\D','','g'),10)=a.cliente_tel)))))
+    GROUP BY a.producto_id`, [tenantId, ids && ids.length ? ids : null, staffId, clienteId, !!soloMostrador]).catch(() => ({ rows: [] }));
+  const m = {}; rows.forEach(r => { m[r.producto_id] = Number(r.q) || 0; }); return m;
+}
+module.exports = { createCheckout, apartadosActivos, precioCliente, aplicarPromo, CheckoutError, PROVEEDORES_ENVIO, cotizacionDolar };

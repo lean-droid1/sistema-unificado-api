@@ -147,7 +147,7 @@ if (!SECRET) {
   console.error('JWT_SECRET no configurado - usando clave de desarrollo (solo local)');
 }
 const JWT_SECRET = SECRET || crypto.randomBytes(32).toString('hex');
-const { createCheckout, CheckoutError, cotizacionDolar, precioCliente } = require('./checkout');
+const { createCheckout, CheckoutError, cotizacionDolar, precioCliente, apartadosActivos } = require('./checkout');
 const checkout = createCheckout(pool);
 
 // Datos de usuario que nunca deben salir hacia el navegador
@@ -774,6 +774,9 @@ async function migrate(){
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS preventa_mostrar_fecha BOOLEAN DEFAULT false`,
     `ALTER TABLE notificaciones_stock ADD COLUMN IF NOT EXISTS telefono VARCHAR(50) DEFAULT ''`,
     `ALTER TABLE notificaciones_stock ADD COLUMN IF NOT EXISTS canal VARCHAR(20) DEFAULT 'email'`,
+    `ALTER TABLE notificaciones_stock ADD COLUMN IF NOT EXISTS motivo VARCHAR(12) DEFAULT 'stock'`,
+    `ALTER TABLE notificaciones_stock ADD COLUMN IF NOT EXISTS usuario_id INT`,
+    `ALTER TABLE notificaciones_stock ADD COLUMN IF NOT EXISTS prioridad INT DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS modelo VARCHAR(200) DEFAULT ''`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS nombre VARCHAR(300) DEFAULT ''`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS envio_gratis BOOLEAN DEFAULT false`,
@@ -860,6 +863,13 @@ async function migrate(){
     `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS reserva_vence_at TIMESTAMPTZ`,
     `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS reserva_estado VARCHAR(20)`,
     `CREATE INDEX IF NOT EXISTS idx_pedidos_reserva ON pedidos (reserva_estado, reserva_vence_at) WHERE reserva_estado='activa'`,
+    `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS reserva_aviso BOOLEAN DEFAULT false`,
+    // Apartados: lo que está en el carrito de un punto de venta (mostrador) o guardado unos minutos para el primero de la lista de espera
+    `CREATE TABLE IF NOT EXISTS apartados (id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT 1, producto_id INT NOT NULL REFERENCES productos(id) ON DELETE CASCADE, cantidad INT NOT NULL DEFAULT 1, tipo VARCHAR(12) NOT NULL DEFAULT 'mostrador', usuario_id INT, usuario_nombre VARCHAR(120) DEFAULT '', cliente_usuario_id INT, cliente_email VARCHAR(200) DEFAULT '', cliente_tel VARCHAR(20) DEFAULT '', espera_id INT, estado VARCHAR(12) NOT NULL DEFAULT 'activo', tomado_por VARCHAR(120) DEFAULT '', datos JSONB, aviso_vence BOOLEAN DEFAULT false, creado_at TIMESTAMPTZ DEFAULT NOW(), vence_at TIMESTAMPTZ NOT NULL, cerrado_at TIMESTAMPTZ)`,
+    `CREATE INDEX IF NOT EXISTS idx_apartados_activos ON apartados (tenant_id, producto_id) WHERE estado='activo'`,
+    // Avisos del panel (campana): reservas nuevas o por vencer, apartados tomados, clientes a avisar por WhatsApp
+    `CREATE TABLE IF NOT EXISTS avisos_panel (id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT 1, tipo VARCHAR(30) DEFAULT '', titulo VARCHAR(200) DEFAULT '', texto VARCHAR(1000) DEFAULT '', pedido_id INT, producto_id INT, para_usuario_id INT, link VARCHAR(600) DEFAULT '', leidos INT[] DEFAULT '{}', creado_at TIMESTAMPTZ DEFAULT NOW())`,
+    `CREATE INDEX IF NOT EXISTS idx_avisos_panel ON avisos_panel (tenant_id, id DESC)`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_minimo INT DEFAULT 0`,
     `ALTER TABLE productos ADD COLUMN IF NOT EXISTS visible BOOLEAN DEFAULT true`,
@@ -1518,12 +1528,13 @@ async function emailReservaCliente(tenantId, pedidoId, tipo){
 }
 // Vence una reserva: cancela el pedido, devuelve el stock y avisa al cliente. Devuelve true si la venció.
 async function vencerReserva(tenantId, pedidoId){
+  let items = [];
   const client = await pool.connect();
   try{
     await client.query('BEGIN');
     const {rows} = await client.query(`SELECT id FROM pedidos WHERE id=$1 AND tenant_id=$2 AND tipo='pedido' AND ${SQL_RESERVA_VIVA} AND reserva_vence_at < NOW() FOR UPDATE`, [pedidoId, tenantId]);
     if(!rows.length){ await client.query('ROLLBACK'); return false; }
-    const {rows: items} = await client.query('SELECT producto_id, variante_id, cantidad FROM pedido_items WHERE pedido_id=$1 AND tenant_id=$2', [pedidoId, tenantId]);
+    items = (await client.query('SELECT producto_id, variante_id, cantidad FROM pedido_items WHERE pedido_id=$1 AND tenant_id=$2', [pedidoId, tenantId])).rows;
     for(const it of items){
       const q = Math.max(0, parseInt(it.cantidad, 10) || 0);
       if(!q || !it.producto_id) continue;
@@ -1540,12 +1551,150 @@ async function vencerReserva(tenantId, pedidoId){
   }catch(e){ await client.query('ROLLBACK').catch(() => {}); throw e; }
   finally{ client.release(); }
   emailReservaCliente(tenantId, pedidoId, 'vencida').catch(() => {});
+  await crearAviso(pool, tenantId, { tipo:'reserva_vencida', titulo:`La reserva #${String(pedidoId).padStart(4,'0')} venció`, texto:'No se retiró a tiempo: se canceló sola y el stock volvió a la venta.', pedido_id:pedidoId });
+  for(const pid of new Set(items.filter(i => !i.variante_id).map(i => i.producto_id).filter(Boolean))) await procesarEspera(tenantId, pid);
   return true;
 }
 // Cada minuto: vence las reservas cuyo plazo ya pasó (todas las tiendas)
 async function vencerReservas(){
   const {rows} = await pool.query(`SELECT id, tenant_id FROM pedidos WHERE tipo='pedido' AND ${SQL_RESERVA_VIVA} AND reserva_vence_at < NOW() ORDER BY reserva_vence_at LIMIT 50`).catch(() => ({rows: []}));
   for(const r of rows){ try{ if(await vencerReserva(r.tenant_id, r.id)) console.log(`[reservas] vencida #${r.id} (tenant ${r.tenant_id})`); }catch(e){ console.log('[reservas] error', r.id, e.message); } }
+}
+// ═══ Apartados de mostrador, lista de espera y avisos del panel ═══
+const APARTADO_MIN = 20;   // lo que está en el carrito de un punto de venta queda apartado 20 minutos (se renueva)
+const ESPERA_MIN = 15;     // prioridad para el primero de la lista de espera cuando algo se libera
+const tel10 = (t)=> String(t||'').replace(/\D/g,'').slice(-10);
+const nombreProd = (p)=> String((p && (p.nombre || p.modelo)) || 'Producto').replace(/\s+/g,' ').trim().slice(0,150);
+const slugProd = (p)=> String((p && (p.nombre || p.modelo)) || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'') || 'producto';
+const horaAR = (d)=> new Date(d).toLocaleTimeString('es-AR', { timeZone:'America/Argentina/Buenos_Aires', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+const pesosSrv = (n)=> '$' + Math.round(Number(n)||0).toLocaleString('es-AR');
+async function crearAviso(db, tenantId, a){
+  try{ await db.query('INSERT INTO avisos_panel (tenant_id,tipo,titulo,texto,pedido_id,producto_id,para_usuario_id,link) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+    [tenantId, String(a.tipo||'').slice(0,30), String(a.titulo||'').slice(0,200), String(a.texto||'').slice(0,1000), a.pedido_id||null, a.producto_id||null, a.para_usuario_id||null, String(a.link||'').slice(0,600)]); }
+  catch(e){ console.log('[avisos] error:', e.message); }
+}
+async function nombreUsuario(db, tenantId, id, def=''){
+  if(!id) return def;
+  const {rows}=await db.query('SELECT nombre, usuario FROM usuarios WHERE id=$1 AND tenant_id=$2', [id, tenantId]).catch(()=>({rows:[]}));
+  return String((rows[0] && (rows[0].nombre || rows[0].usuario)) || def).slice(0,120);
+}
+// Reservas web vigentes y sin pagar que tienen estos productos: el punto de venta las muestra y puede tomar una unidad
+async function reservasWebDe(db, tenantId, ids){
+  const {rows}=await db.query(`SELECT pe.id, pe.reserva_vence_at, pe.reserva_estado, u.nombre AS cliente, pi.producto_id, SUM(pi.cantidad)::int AS cantidad
+    FROM pedido_items pi JOIN pedidos pe ON pe.id=pi.pedido_id LEFT JOIN usuarios u ON u.id=pe.usuario_id
+    WHERE pe.tenant_id=$1 AND pe.tipo='pedido' AND pi.producto_id = ANY($2::int[]) AND pi.variante_id IS NULL
+      AND pe.reserva_estado IN ('activa','sin_limite') AND LOWER(COALESCE(pe.estado,'')) NOT IN ('cancelado','anulado','rechazado','entregado') AND COALESCE(pe.estado_pago,'') NOT IN ('pagado','senado')
+    GROUP BY pe.id, pe.reserva_vence_at, pe.reserva_estado, u.nombre, pi.producto_id ORDER BY pe.reserva_vence_at NULLS LAST`, [tenantId, ids]).catch(()=>({rows:[]}));
+  const m={};
+  for(const r of rows){ if(!(r.cantidad>0)) continue; (m[r.producto_id] || (m[r.producto_id]=[])).push({ pedido_id:r.id, cantidad:r.cantidad, vence_at: r.reserva_estado==='sin_limite' ? null : r.reserva_vence_at, cliente: r.cliente || '' }); }
+  return m;
+}
+async function emailEspera(tenantId, email, p, tipo, { vence=null, extra='' } = {}){
+  try{
+    if(!email || !String(email).includes('@')) return;
+    const {tienda, baseUrl, email: tiendaEmail} = await _tiendaInfo(tenantId);
+    const link = baseUrl ? `${baseUrl}/producto/${slugProd(p)}-${p.id}` : '';
+    const n = escMail(nombreProd(p));
+    const boton = (txt)=> link ? `<p><a href="${link}" style="background:#16a34a;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:700;display:inline-block">${txt}</a></p>` : '';
+    let asunto, cuerpo;
+    if(tipo==='liberado'){
+      asunto=`Se liberó ${nombreProd(p)}: te lo guardamos ${ESPERA_MIN} minutos`;
+      cuerpo=`<h2>Se liberó lo que esperabas</h2><p><b>${n}</b> volvió a estar disponible. Te lo guardamos hasta las <b>${horaAR(vence)}</b> para que lo reserves antes que nadie.</p>${boton('Reservarlo ahora')}<p style="font-size:13px;color:#666">Para que se respete tu lugar, comprá con tu cuenta de este mismo email.</p>`;
+    } else if(tipo==='vendido'){
+      asunto=`${nombreProd(p)} se vendió en el local`;
+      cuerpo=`<h2>Se vendió en el local</h2><p>El cliente que estaba probando <b>${n}</b> se lo llevó. Seguís anotado: te avisamos apenas vuelva a entrar.</p>${boton('Ver el producto')}`;
+    } else {
+      asunto=`Novedad de tu reserva en ${tienda}`;
+      cuerpo=`<h2>Perdón: ${n} se vendió en el local</h2><p>${escMail(extra)}</p><p>Quedaste primero en la lista de espera: si vuelve a entrar o se libera, te avisamos antes que a nadie.</p>${boton('Ver el producto')}`;
+    }
+    await _sendMail(email, asunto, `<div style="font-family:system-ui,sans-serif;max-width:520px;margin:0 auto">${cuerpo}<p style="color:#888;font-size:12px">${escMail(tienda)}</p></div>`, { fromName: tienda, replyTo: tiendaEmail || undefined });
+  }catch(e){ console.log('[espera-mail] exc:', e.message); }
+}
+// Se liberó stock (salió de un mostrador, venció un apartado o una reserva): el primero de la lista de espera
+// queda con prioridad unos minutos y se le avisa (email automático; si dejó WhatsApp, aviso en el panel para mandárselo)
+async function procesarEspera(tenantId, productoId){
+  const client=await pool.connect(); const enviar=[]; let p=null;
+  try{
+    await client.query('BEGIN');
+    const {rows:pr}=await client.query('SELECT id, nombre, modelo, stock, permitir_sin_stock, es_digital, es_preventa FROM productos WHERE id=$1 AND tenant_id=$2 FOR UPDATE', [productoId, tenantId]);
+    p=pr[0];
+    if(!p || p.permitir_sin_stock || p.es_digital || p.es_preventa){ await client.query('ROLLBACK'); return; }
+    const ap=await apartadosActivos(client, tenantId, [p.id]);
+    const libre=(Number(p.stock)||0)-(ap[p.id]||0);
+    if(libre<=0){ await client.query('ROLLBACK'); return; }
+    const {rows:ws}=await client.query('SELECT * FROM notificaciones_stock WHERE tenant_id=$1 AND producto_id=$2 AND notificado=false ORDER BY COALESCE(prioridad,0) DESC, created_at ASC LIMIT $3 FOR UPDATE SKIP LOCKED', [tenantId, p.id, Math.min(libre, 5)]);
+    for(const w of ws){
+      const vence=new Date(Date.now()+ESPERA_MIN*60000);
+      await client.query("INSERT INTO apartados (tenant_id,producto_id,cantidad,tipo,cliente_usuario_id,cliente_email,cliente_tel,espera_id,vence_at) VALUES ($1,$2,1,'espera',$3,$4,$5,$6,$7)",
+        [tenantId, p.id, w.usuario_id||null, String(w.email||'').trim().slice(0,200), tel10(w.telefono), w.id, vence]);
+      await client.query('UPDATE notificaciones_stock SET notificado=true WHERE id=$1', [w.id]);
+      enviar.push({ w, vence });
+    }
+    await client.query('COMMIT');
+  }catch(e){ await client.query('ROLLBACK').catch(()=>{}); console.log('[espera] error:', e.message); return; }
+  finally{ client.release(); }
+  if(!enviar.length) return;
+  const {baseUrl}=await _tiendaInfo(tenantId);
+  const link=baseUrl ? `${baseUrl}/producto/${slugProd(p)}-${p.id}` : '';
+  for(const {w, vence} of enviar){
+    const t=tel10(w.telefono);
+    if(w.email && w.canal!=='whatsapp'){
+      emailEspera(tenantId, w.email, p, 'liberado', { vence }).catch(()=>{});
+      await crearAviso(pool, tenantId, { tipo:'espera', titulo:`Se liberó ${nombreProd(p)}`, texto:`Le avisamos por email a ${w.email} (lista de espera). Tiene prioridad hasta las ${horaAR(vence)}.`, producto_id:p.id });
+    } else if(t.length===10){
+      const msg=`Hola! Se liberó ${nombreProd(p)} que estabas esperando. Te lo guardamos hasta las ${horaAR(vence)}${link ? `. Reservalo acá: ${link}` : '.'}`;
+      await crearAviso(pool, tenantId, { tipo:'espera_whatsapp', titulo:`Avisale por WhatsApp: se liberó ${nombreProd(p)}`, texto:`Cliente en lista de espera (${t}). Tiene prioridad hasta las ${horaAR(vence)}.`, producto_id:p.id, link:`https://wa.me/549${t}?text=${encodeURIComponent(msg)}` });
+    }
+  }
+}
+// Después de una venta de mostrador: las prioridades de lista de espera que se quedaron sin unidad vuelven primeras a la fila,
+// y si se agotó, a los que esperaban que se libere se les cuenta que se vendió (siguen anotados para cuando vuelva a entrar)
+async function postVentaMostrador(tenantId, productIds){
+  for(const pid of [...new Set(productIds)]){
+    try{
+      const {rows:pr}=await pool.query('SELECT id, nombre, modelo, stock FROM productos WHERE id=$1 AND tenant_id=$2', [pid, tenantId]);
+      const p=pr[0]; if(!p) continue;
+      const stock=Math.max(0, Number(p.stock)||0);
+      const {rows:esp}=await pool.query("SELECT id, espera_id, cliente_email FROM apartados WHERE tenant_id=$1 AND producto_id=$2 AND tipo='espera' AND estado='activo' AND vence_at>NOW() ORDER BY creado_at DESC", [tenantId, pid]);
+      const {rows:mos}=await pool.query("SELECT COALESCE(SUM(cantidad),0)::int AS q FROM apartados WHERE tenant_id=$1 AND producto_id=$2 AND tipo='mostrador' AND estado='activo' AND vence_at>NOW()", [tenantId, pid]);
+      let sobran=esp.length - Math.max(0, stock - (mos[0] ? mos[0].q : 0));
+      for(const e of esp){
+        if(sobran<=0) break;
+        await pool.query("UPDATE apartados SET estado='liberado', cerrado_at=NOW() WHERE id=$1", [e.id]);
+        if(e.espera_id) await pool.query('UPDATE notificaciones_stock SET notificado=false, prioridad=GREATEST(COALESCE(prioridad,0),1) WHERE id=$1', [e.espera_id]);
+        if(e.cliente_email) emailEspera(tenantId, e.cliente_email, p, 'vendido').catch(()=>{});
+        sobran--;
+      }
+      if(stock>0) continue;
+      const {rows:ws}=await pool.query("UPDATE notificaciones_stock SET motivo='stock' WHERE tenant_id=$1 AND producto_id=$2 AND notificado=false AND motivo='apartado' RETURNING email, canal", [tenantId, pid]);
+      for(const w of ws) if(w.email && w.canal!=='whatsapp') emailEspera(tenantId, w.email, p, 'vendido').catch(()=>{});
+    }catch(e){ console.log('[post-venta] error:', e.message); }
+  }
+}
+// El cliente de la lista de espera compró: su prioridad queda usada
+async function consumirEsperas(tenantId, userId, productIds){
+  if(!userId || !productIds.length) return;
+  await pool.query(`UPDATE apartados a SET estado='vendido', cerrado_at=NOW() WHERE a.tenant_id=$1 AND a.tipo='espera' AND a.estado='activo' AND a.producto_id = ANY($3::int[])
+    AND (a.cliente_usuario_id=$2 OR EXISTS (SELECT 1 FROM usuarios u WHERE u.id=$2 AND u.tenant_id=$1
+      AND ((COALESCE(a.cliente_email,'')<>'' AND LOWER(u.email)=LOWER(a.cliente_email))
+        OR (COALESCE(a.cliente_tel,'')<>'' AND RIGHT(REGEXP_REPLACE(COALESCE(u.telefono,''),'\\D','','g'),10)=a.cliente_tel))))`, [tenantId, userId, productIds]).catch(()=>{});
+}
+// Cada minuto: vence apartados (y avisa a la lista de espera), y avisa en el panel lo que está por vencer
+async function procesarApartados(){
+  const {rows:venc}=await pool.query("UPDATE apartados SET estado='vencido', cerrado_at=NOW() WHERE estado='activo' AND vence_at<=NOW() RETURNING tenant_id, producto_id").catch(()=>({rows:[]}));
+  const vistos=new Set();
+  for(const v of venc){ const k=`${v.tenant_id}:${v.producto_id}`; if(vistos.has(k)) continue; vistos.add(k); await procesarEspera(v.tenant_id, v.producto_id); }
+  const {rows:pv}=await pool.query("UPDATE apartados a SET aviso_vence=true FROM productos p WHERE a.estado='activo' AND a.tipo='mostrador' AND NOT COALESCE(a.aviso_vence,false) AND a.vence_at <= NOW() + INTERVAL '3 minutes' AND p.id=a.producto_id RETURNING a.tenant_id, a.usuario_id, a.producto_id, p.nombre, p.modelo").catch(()=>({rows:[]}));
+  for(const r of pv) await crearAviso(pool, r.tenant_id, { tipo:'apartado_vence', titulo:`Vence el apartado de ${nombreProd(r)}`, texto:'Quedan 3 minutos. Si el cliente lo sigue probando, tocá "Renovar" en el punto de venta.', producto_id:r.producto_id, para_usuario_id:r.usuario_id });
+  const {rows:rv}=await pool.query(`UPDATE pedidos SET reserva_aviso=true WHERE tipo='pedido' AND ${SQL_RESERVA_VIVA} AND NOT COALESCE(reserva_aviso,false) AND reserva_vence_at <= NOW() + INTERVAL '15 minutes' AND reserva_vence_at > NOW() RETURNING id, tenant_id, usuario_id, reserva_vence_at`).catch(()=>({rows:[]}));
+  for(const r of rv){
+    const cli=await nombreUsuario(pool, r.tenant_id, r.usuario_id, '');
+    await crearAviso(pool, r.tenant_id, { tipo:'reserva_vence', titulo:`La reserva #${String(r.id).padStart(4,'0')} vence a las ${horaAR(r.reserva_vence_at)}`, texto:`${cli ? cli + '. ' : ''}Si viene en camino, extendela desde el pedido; si no, se cancela sola.`, pedido_id:r.id });
+  }
+  if(new Date().getMinutes()===7){
+    await pool.query("DELETE FROM avisos_panel WHERE creado_at < NOW() - INTERVAL '30 days'").catch(()=>{});
+    await pool.query("DELETE FROM apartados WHERE estado<>'activo' AND COALESCE(cerrado_at, creado_at) < NOW() - INTERVAL '30 days'").catch(()=>{});
+  }
 }
 async function emailCompraCliente(tenantId, pedidos, comprador){
   try{
@@ -2127,6 +2276,27 @@ app.post('/api/productos/rehost-imagenes', authPerm('productos'), async (req,res
 });
 
 // PRODUCTOS V4 con permitir_sin_stock y es_digital
+// La tienda muestra el stock que de verdad se puede comprar: lo apartado en un punto de venta no cuenta
+// (y se marca "en_prueba" para mostrar "lo están probando en el local"). El panel y el punto de venta ven el real.
+async function ajustarStockPublico(req, body){
+  if(!body || typeof body!=='object' || esStaffReq(req)) return body;
+  const lista = Array.isArray(body) ? body : (Array.isArray(body.productos) ? body.productos : (Array.isArray(body.items) ? body.items : (body.id && body.stock!==undefined ? [body] : [])));
+  const prods = lista.filter(x => x && typeof x==='object' && Number(x.id)>0 && x.stock!==undefined && x.stock!==null);
+  if(!prods.length) return body;
+  const ap = await apartadosActivos(pool, req.tenantId, [...new Set(prods.map(x=>Number(x.id)))], { clienteId: req.user ? req.user.id : null });
+  for(const x of prods){
+    const q = ap[x.id] || 0;
+    if(q>0 && !x.permitir_sin_stock && !x.es_digital){ const st=Math.max(0, Number(x.stock)||0); x.en_prueba=Math.min(st, q); x.stock=st-x.en_prueba; }
+  }
+  return body;
+}
+app.use('/api/productos', (req,res,next)=>{
+  // Solo listados y fichas de productos (las variantes y lo del panel no se tocan)
+  if(req.method!=='GET' || /\/(variantes-full|reservado-real|costo-sospechoso|indice)\b/.test(req.path)) return next();
+  const json=res.json.bind(res);
+  res.json=(body)=>{ ajustarStockPublico(req, body).then(b=>json(b), ()=>json(body)); return res; };
+  next();
+});
 app.get('/api/productos/relacionados/:id', optionalAuth, async (req,res)=>{
   try{
     const {rows:base}=await pool.query('SELECT categoria, seccion_id, marca FROM productos WHERE id=$1 AND tenant_id=$2', [req.params.id, req.tenantId]);
@@ -3817,7 +3987,7 @@ app.get('/api/pedidos/:id', auth(), async (req,res)=>{ try{ const {rows}=await p
 // Helpers compartidos: stock (siempre filtrado por tienda) e inserción de ítems.
 const TXT = (v, max) => String(v == null ? '' : v).slice(0, max);
 const round2srv = (n) => Math.round((Number(n) || 0) * 100) / 100;
-async function validarStockItems(client, tenantId, items){
+async function validarStockItems(client, tenantId, items, opts={}){
   // Se suma la cantidad por producto (dos líneas del mismo producto se controlan juntas) y las filas se bloquean
   // hasta el final de la compra (FOR UPDATE, en orden de id): dos compras al mismo tiempo ya no se llevan la última unidad.
   const porProd=new Map();
@@ -3834,6 +4004,8 @@ async function validarStockItems(client, tenantId, items){
   const secIds=[...new Set(prods.map(r=>r.seccion_id).filter(Boolean))];
   const {rows:secs}=secIds.length ? await client.query('SELECT id, ignorar_stock, permitir_sin_stock FROM secciones WHERE id = ANY($1::int[]) AND tenant_id=$2', [secIds, tenantId]) : {rows:[]};
   const secMap={}; secs.forEach(x=>{ secMap[x.id]=x; });
+  // Lo apartado en un punto de venta (o con prioridad para otro cliente de la lista de espera) no se puede vender
+  const apart=await apartadosActivos(client, tenantId, ids, opts);
   for(const pr of prods){
     const e=porProd.get(pr.id); const nombre=e.nombre||pr.nombre||'';
     if(e.preventa || pr.es_preventa){
@@ -3843,7 +4015,12 @@ async function validarStockItems(client, tenantId, items){
     }
     const sec=secMap[pr.seccion_id]||{};
     const puedeSinStock = pr.permitir_sin_stock || pr.es_digital || sec.permitir_sin_stock || sec.ignorar_stock;
-    if(!puedeSinStock && Number(pr.stock) < e.cant) throw new CheckoutError(`Sin stock suficiente: ${nombre} (disponible: ${Math.max(0, Number(pr.stock)||0)})`);
+    const stockPr=Math.max(0, Number(pr.stock)||0), enPrueba=Math.min(stockPr, apart[pr.id]||0), disp=stockPr-enPrueba;
+    if(!puedeSinStock && disp < e.cant){
+      if(enPrueba>0 && opts.staffId) throw new CheckoutError(`"${nombre}" lo tiene apartado otro vendedor en el punto de venta (disponible: ${disp}). Agregalo desde el punto de venta para tomarlo.`);
+      if(enPrueba>0 && disp<=0) throw new CheckoutError(`"${nombre}" lo están probando ahora en el local. Si no se lo llevan se libera: pedí que te avisemos desde el producto.`);
+      throw new CheckoutError(`Sin stock suficiente: ${nombre} (disponible: ${disp})`);
+    }
   }
 }
 // Precio "desde" de un producto con variantes: la variante EN PESOS más barata (es la que se muestra y la que lee Google);
@@ -3954,6 +4131,7 @@ app.post('/api/carrito/cotizar', optionalAuth, limiteCodigos('cupon'), async (re
 // Cliente: solo puede guardar PRESUPUESTOS, con precios calculados por el servidor.
 app.post('/api/pedidos', auth(), async (req,res)=>{
   const client=await pool.connect();
+  let vendidosPos=[];
   try{
     const staff=await esStaffPedidos(req);
     const b=req.body||{};
@@ -3976,13 +4154,17 @@ app.post('/api/pedidos', auth(), async (req,res)=>{
         const {rows:uu}=await client.query('SELECT 1 FROM usuarios WHERE id=$1 AND tenant_id=$2', [pedidoUserId, req.tenantId]);
         if(!uu[0]) throw new CheckoutError('El cliente elegido no existe');
       }
-      if(!esPresupuesto) await validarStockItems(client, req.tenantId, items);
+      if(!esPresupuesto) await validarStockItems(client, req.tenantId, items, { staffId: req.user.id, soloMostrador: true });
       const esReserva = items.some(it => it._preventa === true);
       const {rows}=await client.query('INSERT INTO pedidos (tenant_id,usuario_id,seccion_id,tipo,metodo_pago,notas,cupon_codigo,subtotal,descuento,total,datos_envio,notificar_wa,costo_envio,metodo_envio,cp_destino,is_test,estado,estado_pago,sena,es_reserva) VALUES ($20,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *',
         [pedidoUserId, b.seccion_id||null, b.tipo||'pedido', TXT(b.metodo_pago,100), TXT(b.notas,4000), TXT(b.cupon_codigo,50), Number(b.subtotal)||0, Number(b.descuento)||0, Number(b.total)||0, TXT(b.datos_envio,8000), b.notificar_wa!==false, Number(b.costo_envio)||0, TXT(b.metodo_envio,100), TXT(b.cp_destino,20), !!b.is_test, b.estado||'pendiente', b.estado_pago||'impago', Number(b.sena)||0, esReserva, req.tenantId]);
       pedido=rows[0];
       await insertarItems(client, req.tenantId, pedido.id, items, !esPresupuesto);
       await etiquetarMoneda(client, pedido.id);
+      if(!esPresupuesto){
+        vendidosPos=[...new Set(items.map(i=>parseInt(i.producto_id,10)).filter(n=>n>0))];
+        if(vendidosPos.length) await client.query("UPDATE apartados SET estado='vendido', cerrado_at=NOW() WHERE tenant_id=$1 AND tipo='mostrador' AND usuario_id=$2 AND estado='activo' AND producto_id = ANY($3::int[])", [req.tenantId, req.user.id, vendidosPos]);
+      }
       if(b.cupon_codigo) await client.query("UPDATE cupones SET usos_actuales = COALESCE(usos_actuales,0) + 1 WHERE UPPER(codigo)=UPPER($1) AND tenant_id=$2", [String(b.cupon_codigo), req.tenantId]);
       // Cuenta corriente automática: SOLO si el pedido se marca como "debe" (fiado)
       const ep=String(b.estado_pago||'impago');
@@ -4025,6 +4207,7 @@ app.post('/api/pedidos', auth(), async (req,res)=>{
       if(ids.length===2) pedido.vinculado=(await client.query('SELECT * FROM pedidos WHERE id=$1', [ids[1]])).rows[0];
     }
     await client.query('COMMIT');
+    if(vendidosPos.length) postVentaMostrador(req.tenantId, vendidosPos).catch(()=>{});
     res.json(pedido);
   }catch(e){ await client.query('ROLLBACK').catch(()=>{}); errorPedido(res, e); }
   finally{ client.release(); }
@@ -4060,7 +4243,7 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
     client=await pool.connect();
     await client.query('BEGIN');
     // Stock de todo el carrito junto (bloquea los productos en orden de id: sin cruces con otras compras o ediciones)
-    await validarStockItems(client, req.tenantId, cot.secciones.flatMap(x=>x._items));
+    await validarStockItems(client, req.tenantId, cot.secciones.flatMap(x=>x._items), { clienteId: req.user.id });
     const creados=[];
     for(const s of cot.secciones){
       const ped=peds.find(p=>String(p.seccion_id)===String(s.seccion_id)) || peds[0];
@@ -4111,6 +4294,8 @@ app.post('/api/pedidos/multi', auth(), async (req,res)=>{
     marcarCarritoComprado(req.tenantId, req.user.id, creados).catch(()=>{});
     notificarVentaAdmin(creados, req.user).catch(()=>{});
     emailCompraCliente(req.tenantId, creados, req.user).catch(()=>{});
+    consumirEsperas(req.tenantId, req.user.id, [...new Set(cot.secciones.flatMap(x=>x._items).map(i=>i.producto_id).filter(Boolean))]).catch(()=>{});
+    for(const c of creados) if(c.reserva_estado==='activa') crearAviso(pool, req.tenantId, { tipo:'reserva_nueva', titulo:`Nueva reserva #${String(c.id).padStart(4,'0')} para retirar`, texto:`${(cot.ctx && cot.ctx.user && cot.ctx.user.nombre) || 'Un cliente'} reservó para retirar en el local. Vence ${fmtFechaHoraAR(c.reserva_vence_at)}.`, pedido_id:c.id }).catch(()=>{});
     res.json({ok:true, pedidos: creados, totales: cot.totales});
   }catch(e){ if(client) await client.query('ROLLBACK').catch(()=>{}); errorPedido(res, e); }
   finally{ if(client) client.release(); }
@@ -4128,7 +4313,7 @@ app.post('/api/pedidos/:id/reserva', authPerm('pedidos'), async (req,res)=>{
       const cfg=await cfgReservas(req.tenantId);
       const base=p.reserva_vence_at && new Date(p.reserva_vence_at)>new Date() ? new Date(p.reserva_vence_at) : new Date();
       const vence=sumarMinutosHabiles(base, minutos, cfg.horario, cfg.cerradoFecha);
-      await pool.query('UPDATE pedidos SET reserva_vence_at=$1 WHERE id=$2 AND tenant_id=$3', [vence, id, req.tenantId]);
+      await pool.query('UPDATE pedidos SET reserva_vence_at=$1, reserva_aviso=false WHERE id=$2 AND tenant_id=$3', [vence, id, req.tenantId]);
       if((req.body||{}).avisar) emailReservaCliente(req.tenantId, id, 'extendida').catch(()=>{});
       return res.json({ok:true, reserva_estado:'activa', reserva_vence_at:vence});
     }
@@ -4144,6 +4329,170 @@ app.post('/api/pedidos/:id/reserva', authPerm('pedidos'), async (req,res)=>{
   }catch(e){ fallo(res,e); }
 });
 
+// ── Punto de venta: lo que está en el carrito del mostrador queda apartado (nadie más lo puede vender) ──
+const CAMPOS_POS = 'p.id, p.nombre, p.modelo, p.categoria, p.imagen, p.precio_base, p.precio_oferta, p.precio_eft, p.moneda, p.stock, p.permitir_sin_stock, p.es_digital, p.es_preventa, p.seccion_id';
+app.get('/api/apartados/mios', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const {rows}=await pool.query(`SELECT a.cantidad AS apartado_cantidad, a.vence_at AS apartado_vence, ${CAMPOS_POS} FROM apartados a JOIN productos p ON p.id=a.producto_id AND p.tenant_id=a.tenant_id
+      WHERE a.tenant_id=$1 AND a.tipo='mostrador' AND a.usuario_id=$2 AND a.estado='activo' AND a.vence_at>NOW() ORDER BY a.creado_at`, [req.tenantId, req.user.id]);
+    res.json(rows);
+  }catch(e){ fallo(res,e); }
+});
+// Estado de varios productos para el punto de venta: mi apartado, el de otros vendedores, lista de espera y reservas web
+app.get('/api/apartados/estado', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const ids=[...new Set(String(req.query.ids||'').split(',').map(x=>parseInt(x,10)).filter(n=>n>0))].slice(0,100);
+    if(!ids.length) return res.json({});
+    const {rows}=await pool.query(`SELECT producto_id, tipo, usuario_id, usuario_nombre, cantidad, creado_at, vence_at, estado, tomado_por, cerrado_at FROM apartados
+      WHERE tenant_id=$1 AND producto_id = ANY($2::int[]) AND ((estado='activo' AND vence_at>NOW()) OR (usuario_id=$3 AND tipo='mostrador' AND estado IN ('tomado','vencido') AND cerrado_at > NOW() - INTERVAL '2 hours'))
+      ORDER BY creado_at`, [req.tenantId, ids, req.user.id]);
+    const {rows:esp}=await pool.query('SELECT producto_id, COUNT(*)::int AS n FROM notificaciones_stock WHERE tenant_id=$1 AND producto_id = ANY($2::int[]) AND notificado=false GROUP BY producto_id', [req.tenantId, ids]).catch(()=>({rows:[]}));
+    const out={};
+    const de=(pid)=> out[pid] || (out[pid]={ mio:null, perdido:null, otros:[], espera:0, en_lista:0, reservas:[] });
+    for(const r of rows){
+      const o=de(r.producto_id);
+      if(r.estado!=='activo'){ o.perdido={ estado:r.estado, por:r.tomado_por||'', at:r.cerrado_at }; continue; }
+      if(r.tipo==='espera'){ o.espera+=Number(r.cantidad)||0; continue; }
+      if(Number(r.usuario_id)===Number(req.user.id)) o.mio={ cantidad:r.cantidad, vence_at:r.vence_at };
+      else o.otros.push({ usuario_nombre:r.usuario_nombre, cantidad:r.cantidad, desde:r.creado_at, vence_at:r.vence_at });
+    }
+    for(const k of Object.keys(out)) if(out[k].mio) out[k].perdido=null;
+    for(const e of esp) de(e.producto_id).en_lista=e.n;
+    const rs=await reservasWebDe(pool, req.tenantId, ids);
+    for(const pid of Object.keys(rs)) de(pid).reservas=rs[pid];
+    res.json(out);
+  }catch(e){ fallo(res,e); }
+});
+// Apartar / cambiar cantidad / sacar (cantidad 0). Con { tomar:true } se lleva lo que tiene apartado otro vendedor (le llega un aviso).
+// En el mismo instante gana el mostrador: las prioridades de la lista de espera no frenan al punto de venta.
+app.post('/api/apartados', authPerm('pedidos'), async (req,res)=>{
+  const b=req.body||{}; const pid=parseInt(b.producto_id,10); const cant=Math.max(0, Math.min(10000, parseInt(b.cantidad,10)||0));
+  if(!pid) return res.status(400).json({error:'Falta el producto'});
+  const client=await pool.connect(); let liberar=false, resp=null;
+  try{
+    await client.query('BEGIN');
+    const {rows:pr}=await client.query('SELECT p.id, p.nombre, p.modelo, p.stock, p.permitir_sin_stock, p.es_digital, p.es_preventa, s.ignorar_stock, s.permitir_sin_stock AS sec_sin FROM productos p LEFT JOIN secciones s ON s.id=p.seccion_id AND s.tenant_id=p.tenant_id WHERE p.id=$1 AND p.tenant_id=$2 FOR UPDATE OF p', [pid, req.tenantId]);
+    const p=pr[0];
+    if(!p){ await client.query('ROLLBACK'); return res.status(404).json({error:'Producto no encontrado'}); }
+    const sinLimite=!!(p.permitir_sin_stock||p.es_digital||p.es_preventa||p.ignorar_stock||p.sec_sin);
+    const {rows:mios}=await client.query("SELECT id, cantidad FROM apartados WHERE tenant_id=$1 AND producto_id=$2 AND tipo='mostrador' AND usuario_id=$3 AND estado='activo' ORDER BY id FOR UPDATE", [req.tenantId, pid, req.user.id]);
+    const previo=mios.reduce((t,m)=>t+(Number(m.cantidad)||0),0);
+    if(cant===0 || sinLimite){
+      if(mios.length) await client.query("UPDATE apartados SET estado='liberado', cerrado_at=NOW() WHERE id = ANY($1::int[])", [mios.map(m=>m.id)]);
+      await client.query('COMMIT');
+      liberar = mios.length>0 && !sinLimite;
+      resp={ ok:true, cantidad: sinLimite ? cant : 0, sin_limite: sinLimite };
+    } else {
+      const {rows:otros}=await client.query("SELECT id, usuario_id, usuario_nombre, cantidad, creado_at, vence_at FROM apartados WHERE tenant_id=$1 AND producto_id=$2 AND tipo='mostrador' AND estado='activo' AND vence_at>NOW() AND usuario_id IS DISTINCT FROM $3 ORDER BY creado_at DESC FOR UPDATE", [req.tenantId, pid, req.user.id]);
+      const otrosQ=otros.reduce((t,o)=>t+(Number(o.cantidad)||0),0), stock=Math.max(0, Number(p.stock)||0), libre=stock-otrosQ;
+      const staffNom=await nombreUsuario(client, req.tenantId, req.user.id, 'Vendedor');
+      const tomados=[];
+      if(cant>libre){
+        if(!b.tomar || otrosQ===0 || cant>stock){
+          await client.query('ROLLBACK');
+          const reservas=(await reservasWebDe(pool, req.tenantId, [pid]))[pid]||[];
+          return res.status(409).json({ conflicto:true, error: otrosQ>0 ? 'Lo tiene apartado otro vendedor en el punto de venta' : (reservas.length ? 'Lo reservó un cliente de la web' : `Sin stock suficiente (hay ${stock})`),
+            stock, disponible:Math.max(0,libre), puede_tomar: otrosQ>0 && cant<=stock,
+            otros: otros.map(o=>({ usuario_nombre:o.usuario_nombre, cantidad:o.cantidad, desde:o.creado_at, vence_at:o.vence_at })), reservas });
+        }
+        let falta=cant-libre;
+        for(const o of otros){
+          if(falta<=0) break;
+          const q=Math.min(falta, Number(o.cantidad)||0); if(q<=0) continue;
+          if(q>=Number(o.cantidad)) await client.query("UPDATE apartados SET estado='tomado', tomado_por=$2, cerrado_at=NOW() WHERE id=$1", [o.id, staffNom]);
+          else await client.query('UPDATE apartados SET cantidad=cantidad-$2 WHERE id=$1', [o.id, q]);
+          tomados.push({ usuario_id:o.usuario_id, q }); falta-=q;
+        }
+      }
+      const vence=new Date(Date.now()+APARTADO_MIN*60000);
+      if(mios.length){
+        await client.query('UPDATE apartados SET cantidad=$2, vence_at=$3, aviso_vence=false WHERE id=$1', [mios[0].id, cant, vence]);
+        if(mios.length>1) await client.query("UPDATE apartados SET estado='liberado', cerrado_at=NOW() WHERE id = ANY($1::int[])", [mios.slice(1).map(m=>m.id)]);
+      } else await client.query("INSERT INTO apartados (tenant_id,producto_id,cantidad,tipo,usuario_id,usuario_nombre,vence_at) VALUES ($1,$2,$3,'mostrador',$4,$5,$6)", [req.tenantId, pid, cant, req.user.id, staffNom, vence]);
+      await client.query('COMMIT');
+      liberar = cant<previo;
+      resp={ ok:true, cantidad:cant, vence_at:vence, tomado: tomados.length>0 };
+      for(const t of tomados) await crearAviso(pool, req.tenantId, { tipo:'apartado_tomado', titulo:`${staffNom} tomó ${nombreProd(p)}`, texto:`Se llevó ${t.q} de lo que tenías apartado en tu punto de venta.`, producto_id:pid, para_usuario_id:t.usuario_id });
+    }
+  }catch(e){ await client.query('ROLLBACK').catch(()=>{}); client.release(); return fallo(res,e); }
+  client.release();
+  if(liberar) procesarEspera(req.tenantId, pid).catch(()=>{});
+  res.json(resp);
+});
+// Vaciar el carrito del punto de venta sin vender: se libera todo lo apartado
+app.post('/api/apartados/liberar-todos', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const {rows}=await pool.query("UPDATE apartados SET estado='liberado', cerrado_at=NOW() WHERE tenant_id=$1 AND tipo='mostrador' AND usuario_id=$2 AND estado='activo' RETURNING producto_id", [req.tenantId, req.user.id]);
+    for(const pid of new Set(rows.map(r=>r.producto_id))) procesarEspera(req.tenantId, pid).catch(()=>{});
+    res.json({ok:true, liberados:rows.length});
+  }catch(e){ fallo(res,e); }
+});
+// Vender en el mostrador una unidad que estaba reservada por un cliente web (sin pagar): se saca de su reserva
+// (o se cancela si era lo único), queda apartada en este punto de venta, al cliente se le avisa y queda primero en la lista de espera
+app.post('/api/apartados/tomar-reserva', authPerm('pedidos'), async (req,res)=>{
+  const pid=parseInt((req.body||{}).producto_id,10), pedidoId=parseInt((req.body||{}).pedido_id,10);
+  if(!pid || !pedidoId) return res.status(400).json({error:'Faltan datos'});
+  const client=await pool.connect(); let info=null;
+  try{
+    await client.query('BEGIN');
+    const {rows:pe}=await client.query(`SELECT * FROM pedidos WHERE id=$1 AND tenant_id=$2 AND tipo='pedido' AND reserva_estado IN ('activa','sin_limite') AND LOWER(COALESCE(estado,'')) NOT IN ('cancelado','anulado','rechazado','entregado') AND COALESCE(estado_pago,'') NOT IN ('pagado','senado') FOR UPDATE`, [pedidoId, req.tenantId]);
+    const ped=pe[0]; if(!ped) throw new CheckoutError('Esa reserva ya no está vigente (se pagó, se retiró o se canceló).', 409);
+    const {rows:pr}=await client.query('SELECT id, nombre, modelo, stock, permitir_sin_stock, es_digital, es_preventa FROM productos WHERE id=$1 AND tenant_id=$2 FOR UPDATE', [pid, req.tenantId]);
+    const p=pr[0]; if(!p) throw new CheckoutError('Producto no encontrado', 404);
+    const {rows:lineas}=await client.query('SELECT id, cantidad, precio_unitario FROM pedido_items WHERE pedido_id=$1 AND producto_id=$2 AND variante_id IS NULL ORDER BY id', [ped.id, pid]);
+    const linea=lineas.find(l=>Number(l.cantidad)>0); if(!linea) throw new CheckoutError('Esa reserva no tiene este producto', 409);
+    const {rows:tot}=await client.query('SELECT COALESCE(SUM(cantidad),0)::int AS q FROM pedido_items WHERE pedido_id=$1', [ped.id]);
+    const q=1, staffNom=await nombreUsuario(client, req.tenantId, req.user.id, 'Un vendedor'), num=String(ped.id).padStart(4,'0');
+    let cancelada=false, nuevoTotal=Number(ped.total)||0;
+    if(Number(tot[0].q)-q<=0){
+      cancelada=true;
+      await client.query("DELETE FROM cuenta_corriente WHERE pedido_id=$1 AND tipo='cargo' AND tenant_id=$2", [ped.id, req.tenantId]);
+      await client.query("UPDATE pedidos SET estado='cancelado', reserva_estado='tomada', notas=TRIM(COALESCE(notas,'') || ' ' || $3) WHERE id=$1 AND tenant_id=$2", [ped.id, req.tenantId, `[Reserva cancelada ${fmtFechaHoraAR(new Date())}: ${staffNom} vendió "${nombreProd(p)}" en el mostrador; se le avisó al cliente]`]);
+    } else {
+      if(Number(linea.cantidad)-q<=0) await client.query('DELETE FROM pedido_items WHERE id=$1', [linea.id]);
+      else await client.query('UPDATE pedido_items SET cantidad=cantidad-$2 WHERE id=$1', [linea.id, q]);
+      const sub=Number(ped.subtotal)||0, sub2=Math.max(0, sub - q*(Number(linea.precio_unitario)||0));
+      const desc2=sub>0 ? Math.round((Number(ped.descuento)||0)*sub2/sub*100)/100 : 0;
+      nuevoTotal=Math.max(0, Math.round((sub2 - desc2 + (Number(ped.costo_envio)||0))*100)/100);
+      await client.query("UPDATE pedidos SET subtotal=$3, descuento=$4, total=$5, notas=TRIM(COALESCE(notas,'') || ' ' || $6) WHERE id=$1 AND tenant_id=$2", [ped.id, req.tenantId, sub2, desc2, nuevoTotal, `[${fmtFechaHoraAR(new Date())}: ${staffNom} vendió en el mostrador ${q} "${nombreProd(p)}" de esta reserva; se le avisó al cliente]`]);
+      await client.query("UPDATE cuenta_corriente SET monto=GREATEST(0, $3::numeric - COALESCE((SELECT sena FROM pedidos WHERE id=$1),0)) WHERE pedido_id=$1 AND tipo='cargo' AND tenant_id=$2", [ped.id, req.tenantId, nuevoTotal]);
+    }
+    if(!p.permitir_sin_stock && !p.es_digital && !p.es_preventa) await client.query('UPDATE productos SET stock=stock+$3 WHERE id=$1 AND tenant_id=$2', [pid, req.tenantId, q]);
+    const {rows:mio}=await client.query("SELECT id, cantidad FROM apartados WHERE tenant_id=$1 AND producto_id=$2 AND tipo='mostrador' AND usuario_id=$3 AND estado='activo' AND vence_at>NOW() ORDER BY id FOR UPDATE", [req.tenantId, pid, req.user.id]);
+    const vence=new Date(Date.now()+APARTADO_MIN*60000);
+    let cantMia=q;
+    if(mio[0]){ cantMia=(Number(mio[0].cantidad)||0)+q; await client.query('UPDATE apartados SET cantidad=$2, vence_at=$3, aviso_vence=false WHERE id=$1', [mio[0].id, cantMia, vence]); }
+    else await client.query("INSERT INTO apartados (tenant_id,producto_id,cantidad,tipo,usuario_id,usuario_nombre,vence_at) VALUES ($1,$2,$3,'mostrador',$4,$5,$6)", [req.tenantId, pid, q, req.user.id, staffNom, vence]);
+    let email='', tel='';
+    try{ const df=typeof ped.datos_facturacion==='string'?JSON.parse(ped.datos_facturacion):ped.datos_facturacion; email=(df&&(df.email||df.mail))||''; tel=(df&&(df.telefono||df.tel||df.celular))||''; }catch(e){}
+    if(ped.usuario_id){ const {rows:u}=await client.query('SELECT email, telefono FROM usuarios WHERE id=$1 AND tenant_id=$2', [ped.usuario_id, req.tenantId]); email=email||(u[0]&&u[0].email)||''; tel=tel||(u[0]&&u[0].telefono)||''; }
+    if(email || tel10(tel).length===10) await client.query("INSERT INTO notificaciones_stock (producto_id,email,telefono,canal,tenant_id,motivo,usuario_id,prioridad) VALUES ($1,$2,$3,$4,$5,'apartado',$6,2)", [pid, String(email).slice(0,200), tel10(tel), email ? 'email' : 'whatsapp', req.tenantId, ped.usuario_id||null]);
+    await client.query('COMMIT');
+    info={ ped, p, cancelada, nuevoTotal, email, staffNom, num, cantMia, vence };
+  }catch(e){ await client.query('ROLLBACK').catch(()=>{}); client.release(); return errorPedido(res, e); }
+  client.release();
+  const {ped, p, cancelada, nuevoTotal, email, staffNom, num}=info;
+  if(email) emailEspera(req.tenantId, email, p, 'tomado', { extra: cancelada ? `Tu reserva #${num} quedó cancelada porque era lo único que tenía. Disculpá las molestias.` : `Lo sacamos de tu reserva #${num}; el resto te lo seguimos guardando. Nuevo total: ${pesosSrv(nuevoTotal)}.` }).catch(()=>{});
+  await crearAviso(pool, req.tenantId, { tipo:'reserva_tomada', titulo:`${staffNom} vendió ${nombreProd(p)} de la reserva #${num}`, texto: cancelada ? 'La reserva quedó cancelada (no tenía otros productos). Al cliente se le avisó y quedó primero en la lista de espera.' : `Se sacó de la reserva; nuevo total ${pesosSrv(nuevoTotal)}. Al cliente se le avisó y quedó primero en la lista de espera.`, pedido_id:ped.id, producto_id:p.id });
+  res.json({ ok:true, cantidad:info.cantMia, vence_at:info.vence, reserva_cancelada:cancelada });
+});
+// ── Avisos del panel (campana) ──
+app.get('/api/avisos', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const me=req.user.id;
+    const {rows}=await pool.query(`SELECT id, tipo, titulo, texto, pedido_id, producto_id, link, creado_at, ($2 = ANY(COALESCE(leidos,'{}'))) AS leido FROM avisos_panel WHERE tenant_id=$1 AND (para_usuario_id IS NULL OR para_usuario_id=$2) ORDER BY id DESC LIMIT 40`, [req.tenantId, me]);
+    const {rows:n}=await pool.query(`SELECT COUNT(*)::int AS n FROM avisos_panel WHERE tenant_id=$1 AND (para_usuario_id IS NULL OR para_usuario_id=$2) AND NOT ($2 = ANY(COALESCE(leidos,'{}'))) AND creado_at > NOW() - INTERVAL '7 days'`, [req.tenantId, me]);
+    res.json({ avisos:rows, no_leidos:n[0].n });
+  }catch(e){ fallo(res,e); }
+});
+app.post('/api/avisos/leer', authPerm('pedidos'), async (req,res)=>{
+  try{
+    const b=req.body||{};
+    const ids=Array.isArray(b.ids) ? b.ids.map(x=>parseInt(x,10)).filter(n=>n>0).slice(0,200) : [];
+    await pool.query(`UPDATE avisos_panel SET leidos=array_append(COALESCE(leidos,'{}'), $2) WHERE tenant_id=$1 AND (para_usuario_id IS NULL OR para_usuario_id=$2) AND NOT ($2 = ANY(COALESCE(leidos,'{}'))) AND ($3::int[] IS NULL OR id = ANY($3::int[]))`, [req.tenantId, req.user.id, ids.length ? ids : null]);
+    res.json({ok:true});
+  }catch(e){ fallo(res,e); }
+});
 // Carrito abandonado → recuperado cuando el cliente compra. Si se lo contactó, cuenta como recuperado por contacto.
 async function marcarCarritoComprado(tenantId, usuarioId, pedidos){
   if(!usuarioId || !pedidos || !pedidos.length) return;
@@ -4906,7 +5255,20 @@ app.get('/api/favoritos', auth(), async (req,res)=>{ try{ const {rows}=await poo
 app.post('/api/favoritos/:producto_id', auth(), async (req,res)=>{ try{ const b=await bloqueoProductoPublico(req, req.params.producto_id); if(b) return res.status(b.status).json({error:b.error}); await pool.query('INSERT INTO favoritos (usuario_id,producto_id,tenant_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [req.user.id, req.params.producto_id, req.tenantId]); res.json({ok:true}); }catch(e){ fallo(res,e); } });
 app.delete('/api/favoritos/:producto_id', auth(), async (req,res)=>{ try{ await pool.query('DELETE FROM favoritos WHERE usuario_id=$1 AND producto_id=$2 AND tenant_id=$3', [req.user.id, req.params.producto_id, req.tenantId]); res.json({ok:true}); }catch(e){ fallo(res,e); } });
 
-app.post('/api/notificar-stock', formLimiter, async (req,res)=>{ try{ const {producto_id,canal}=req.body||{}; const email=String((req.body||{}).email||'').trim().slice(0,200); const telefono=String((req.body||{}).telefono||'').trim().slice(0,50); if(!producto_id||(!email&&!telefono)) return res.status(400).json({error:'Falta email o teléfono'}); if(!(await productoDeTienda(pool, req.tenantId, producto_id))) return res.status(404).json({error:'Producto no encontrado'}); await pool.query('INSERT INTO notificaciones_stock (producto_id,email,telefono,canal,tenant_id) VALUES ($1,$2,$3,$4,$5)', [producto_id,email||'',telefono||'',['whatsapp','email'].includes(canal)?canal:(telefono?'whatsapp':'email'), req.tenantId]); res.json({ok:true}); }catch(e){ fallo(res,e); } });
+app.post('/api/notificar-stock', formLimiter, optionalAuth, async (req,res)=>{ try{
+  const {producto_id,canal}=req.body||{}; const email=String((req.body||{}).email||'').trim().slice(0,200); const telefono=String((req.body||{}).telefono||'').trim().slice(0,50);
+  const motivo=(req.body||{}).motivo==='apartado' ? 'apartado' : 'stock';
+  if(!producto_id||(!email&&!telefono)) return res.status(400).json({error:'Falta email o teléfono'});
+  if(!(await productoDeTienda(pool, req.tenantId, producto_id))) return res.status(404).json({error:'Producto no encontrado'});
+  const {rows:ya}=await pool.query("SELECT id FROM notificaciones_stock WHERE tenant_id=$1 AND producto_id=$2 AND notificado=false AND ((COALESCE($3,'')<>'' AND LOWER(email)=LOWER($3)) OR (COALESCE($4,'')<>'' AND telefono=$4)) LIMIT 1", [req.tenantId, producto_id, email, telefono]);
+  if(ya[0]){ await pool.query('UPDATE notificaciones_stock SET motivo=$2 WHERE id=$1', [ya[0].id, motivo]); return res.json({ok:true}); }
+  await pool.query('INSERT INTO notificaciones_stock (producto_id,email,telefono,canal,tenant_id,motivo,usuario_id) VALUES ($1,$2,$3,$4,$5,$6,$7)', [producto_id,email||'',telefono||'',['whatsapp','email'].includes(canal)?canal:(telefono?'whatsapp':'email'), req.tenantId, motivo, req.user ? req.user.id : null]);
+  if(motivo==='apartado'){
+    const {rows:hs}=await pool.query("SELECT DISTINCT a.usuario_id, p.nombre, p.modelo FROM apartados a JOIN productos p ON p.id=a.producto_id WHERE a.tenant_id=$1 AND a.producto_id=$2 AND a.tipo='mostrador' AND a.estado='activo' AND a.vence_at>NOW()", [req.tenantId, producto_id]);
+    for(const h of hs) await crearAviso(pool, req.tenantId, { tipo:'espera_nueva', titulo:`Un cliente espera ${nombreProd(h)}`, texto:'Lo tenés apartado en tu punto de venta. Si no se lo llevan, sacalo del carrito y se le avisa solo.', producto_id:Number(producto_id), para_usuario_id:h.usuario_id });
+  }
+  res.json({ok:true});
+}catch(e){ fallo(res,e); } });
 // Admin: ver quién espera stock de qué producto
 app.get('/api/notificaciones-stock', authPerm('productos'), async (req,res)=>{
   try{ const {rows}=await pool.query(`SELECT n.*, p.nombre, p.modelo, p.stock FROM notificaciones_stock n LEFT JOIN productos p ON n.producto_id=p.id AND p.tenant_id=n.tenant_id WHERE n.notificado=false AND n.tenant_id=$1 ORDER BY n.created_at DESC LIMIT 200`, [req.tenantId]); res.json(rows); }
@@ -5074,4 +5436,4 @@ app.use((err, req, res, next) => {
   if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) return res.status(400).json({ error: err.type === 'entity.too.large' ? 'Los datos enviados son demasiado grandes.' : 'Los datos enviados no tienen un formato válido.' });
   fallo(res, err);
 });
-migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); setTimeout(()=>vencerReservas().catch(()=>{}), 20000); setInterval(()=>vencerReservas().catch(()=>{}), 60000); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
+migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); setTimeout(()=>vencerReservas().catch(()=>{}), 20000); setInterval(()=>{ vencerReservas().catch(()=>{}).then(()=>procesarApartados()).catch(e=>console.log('[apartados] error', e.message)); }, 60000); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
