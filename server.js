@@ -876,6 +876,7 @@ async function migrate(){
     `CREATE INDEX IF NOT EXISTS idx_ia_consultas ON ia_consultas (tenant_id, creado_at DESC)`,
     `CREATE TABLE IF NOT EXISTS ia_uso (tenant_id INT NOT NULL, fecha DATE NOT NULL, mensajes INT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, PRIMARY KEY (tenant_id, fecha))`,
     `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS ia_sesion VARCHAR(64)`,
+    `ALTER TABLE ia_chats ADD COLUMN IF NOT EXISTS derivado_aviso_at TIMESTAMPTZ`,
     // Lo que se le enseña al asistente desde el panel: "cuando escriban X, buscá Y"
     `CREATE TABLE IF NOT EXISTS ia_sinonimos (id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT 1, palabra VARCHAR(80) NOT NULL, equivale VARCHAR(120) NOT NULL, creado_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (tenant_id, palabra))`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
@@ -4650,6 +4651,15 @@ async function iaBuscar(tenantId, cfg, consulta, tipo, userId, chatId, canal){
     [tenantId, chatId||null, canal||'web', String(consulta||'').slice(0,200), String(tipo||'').slice(0,60), JSON.stringify(prodsLog), prodsLog.some(x=>x.stock==='a pedido' || Number(x.stock)>0), !!out.paraIA.fuera_de_alcance, !!out.paraIA.sin_resultados]).catch(()=>{});
   return out;
 }
+// Precios que la IA puede mencionar: los reales de lo que buscó (efectivo y transferencia) y sus sumas/múltiplos chicos
+function preciosValidosIA(texto, prods){
+  const montos=[...String(texto).matchAll(/\$\s*(\d{1,3}(?:[.,]\d{3})+|\d+)/g)].map(m=>Number(m[1].replace(/[.,]/g,''))).filter(n=>n>0);
+  if(!montos.length) return true;
+  const base=[]; prods.forEach(p=>{ [p.precio_final, p.precio_efectivo].forEach(v=>{ if(Number(v)>0) base.push(Math.round(Number(v))); }); });
+  const ok=new Set();
+  for(const a of base){ for(let k=1;k<=3;k++) ok.add(a*k); for(const b of base){ ok.add(a+b); for(const c of base) ok.add(a+b+c); } }
+  return montos.every(m=>[...ok].some(v=>Math.abs(v-m)<=1));
+}
 const IA_TOOLS=[
   { name:'buscar_productos', description:'Busca en el catálogo del local (stock y precios reales, ya descontado lo apartado). Usala SIEMPRE antes de hablar de stock o precios. Hacé una búsqueda por cada modelo que pregunte el cliente.',
     input_schema:{ type:'object', properties:{ consulta:{ type:'string', description:'Modelo normalizado, ej: "Moto E40", "Samsung A12", "iPhone 11"' }, tipo:{ type:'string', description:'Qué repuesto busca: módulo, batería, tapa, etc. Vacío si no lo dijo.' } }, required:['consulta'] } },
@@ -4715,8 +4725,10 @@ app.post('/api/ia/chat', iaLimiter, optionalAuth, async (req,res)=>{
           } else if(tu.name==='derivar_a_vendedor'){
             const resumen=String((tu.input||{}).resumen||texto).slice(0,300);
             derivar={ url:waUrl(`Hola! Consulté en el chat de la web: ${resumen}`), resumen };
+            // Un aviso por conversación cada hora (si insiste, no se llena la campana; lo urgente te escribe directo)
+            const {rows:dv}=await pool.query("UPDATE ia_chats SET derivado=true, derivado_aviso_at=NOW() WHERE id=$1 AND (derivado_aviso_at IS NULL OR derivado_aviso_at < NOW() - INTERVAL '1 hour') RETURNING id", [chat.id]).catch(()=>({rows:[]}));
             await pool.query('UPDATE ia_chats SET derivado=true WHERE id=$1', [chat.id]).catch(()=>{});
-            await crearAviso(pool, req.tenantId, { tipo:'consulta_derivada', titulo:'Consulta del chat de la web para un vendedor', texto:`${resumen}${(tu.input||{}).motivo ? ` (${String(tu.input.motivo).slice(0,150)})` : ''}. El cliente puede escribirte por WhatsApp.` });
+            if(dv.length) await crearAviso(pool, req.tenantId, { tipo:'consulta_derivada', titulo:'Consulta del chat de la web para un vendedor', texto:`${resumen}${(tu.input||{}).motivo ? ` (${String(tu.input.motivo).slice(0,150)})` : ''}. El cliente puede escribirte por WhatsApp.` });
             r={ ok:true, nota: cfg.whatsapp ? 'Se le muestra un botón para seguir por WhatsApp con un vendedor.' : 'No hay WhatsApp configurado: pedile que escriba por el botón de contacto.' };
           } else r={ error:'Herramienta desconocida' };
         }catch(e){ console.log('[ia] herramienta', tu.name, e.message); r={ error:'No se pudo consultar ahora' }; }
@@ -4727,6 +4739,11 @@ app.post('/api/ia/chat', iaLimiter, optionalAuth, async (req,res)=>{
     if(!textoFinal) textoFinal = derivar ? 'Te paso con un vendedor por WhatsApp para que te confirme.' : 'Perdón, no pude responder bien. ¿Querés que te atienda un vendedor por WhatsApp?';
     if(!derivar && /vendedor|whatsapp/i.test(textoFinal) && !mostrar.size && cfg.whatsapp) derivar={ url:waUrl(`Hola! Consulta desde la web: ${texto}`), resumen:texto };
     textoFinal=textoFinal.replace(/\*\*/g,'').replace(/^[-*]\s+/gm,'').slice(0,1500);
+    // Control de precios: si la respuesta menciona un precio que no es real (ni la suma de hasta 3 unidades), no se manda
+    if(!preciosValidosIA(textoFinal, [...mostrar.values()])){
+      console.log('[ia] respuesta con precio no válido bloqueada:', textoFinal.slice(0,200));
+      textoFinal = mostrar.size ? 'Te dejo abajo el precio y el stock actualizados de cada uno. ¿Querés reservar alguno?' : 'Para no pasarte un precio equivocado, decime el modelo y te lo busco con el precio actualizado.';
+    }
     const nueva=[...(Array.isArray(chat.mensajes)?chat.mensajes:[]), { role:'user', content:texto, at:new Date().toISOString() }, { role:'assistant', content:textoFinal, at:new Date().toISOString(), productos:[...mostrar.keys()] }].slice(-40);
     await pool.query('UPDATE ia_chats SET mensajes=$2, actualizado_at=NOW() WHERE id=$1', [chat.id, JSON.stringify(nueva)]).catch(()=>{});
     sumarUsoIA(req.tenantId, tin, tout, 1);
