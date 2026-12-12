@@ -4879,6 +4879,32 @@ app.post('/api/ia/probar-busqueda', authPerm('stats'), async (req,res)=>{
     res.json({ busca:aplicado, ...r });
   }catch(e){ fallo(res,e); }
 });
+// ── Lista de precios para compartir (estados y grupos de WhatsApp): productos de las categorías elegidas con el precio de hoy ──
+app.post('/api/lista-precios', authPerm('productos'), async (req,res)=>{
+  try{
+    const b=req.body||{};
+    const pares=(Array.isArray(b.categorias)?b.categorias:[]).map(String).slice(0,80).map(x=>{ const i=x.indexOf('|'); return { sec:parseInt(x.slice(0,i),10), cat:x.slice(i+1) }; }).filter(x=>x.sec>0 && x.cat);
+    if(!pares.length) return res.json([]);
+    const params=[req.tenantId];
+    const cond=pares.map(x=>{ params.push(x.sec, x.cat); return `(p.seccion_id=$${params.length-1} AND p.categoria=$${params.length})`; });
+    const {rows}=await pool.query(`SELECT p.id, p.nombre, p.modelo, p.marca, p.categoria, p.compatibilidad, p.seccion_id, p.precio_base, p.precio_oferta, p.precio_eft, p.moneda, p.stock, p.permitir_sin_stock, p.es_digital, p.es_preventa, p.preventa_descuento_pct, p.usa_variantes
+      FROM productos p WHERE p.tenant_id=$1 AND p.visible=true AND (${cond.join(' OR ')}) ORDER BY p.categoria, p.marca NULLS LAST, p.nombre LIMIT 3000`, params);
+    const ctx=await checkout.contexto(pool, req.tenantId, null);
+    const out=[];
+    for(const p of rows){
+      const sinLim=!!(p.permitir_sin_stock||p.es_digital||p.es_preventa);
+      const st=Math.max(0, Number(p.stock)||0);
+      if(b.solo_stock && !sinLim && st<=0) continue;
+      const sec=ctx.secciones[p.seccion_id];
+      const {precio}=precioCliente(p, { lista:ctx.lista, precioFijo:ctx.pf[p.id], promos:ctx.promos, user:null, seccionSlug:sec&&sec.slug });
+      const final=Math.round(Number(precio)||0), eftRaw=Number(p.precio_eft)||0;
+      if(!final) continue;
+      const eft=!p.es_preventa && !p.usa_variantes && eftRaw>0 && eftRaw<final ? Math.round(eftRaw) : null;
+      out.push({ id:p.id, nombre:p.nombre, modelo:p.modelo, marca:p.marca||'', categoria:p.categoria, compatibilidad:p.compatibilidad||'', seccion_id:p.seccion_id, stock:sinLim?null:st, precio:final, precio_eft:eft, moneda:p.moneda||'ARS' });
+    }
+    res.json(out);
+  }catch(e){ fallo(res,e); }
+});
 // Carrito abandonado → recuperado cuando el cliente compra. Si se lo contactó, cuenta como recuperado por contacto.
 async function marcarCarritoComprado(tenantId, usuarioId, pedidos){
   if(!usuarioId || !pedidos || !pedidos.length) return;
