@@ -877,6 +877,7 @@ async function migrate(){
     `CREATE TABLE IF NOT EXISTS ia_uso (tenant_id INT NOT NULL, fecha DATE NOT NULL, mensajes INT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, PRIMARY KEY (tenant_id, fecha))`,
     `ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS ia_sesion VARCHAR(64)`,
     `ALTER TABLE ia_chats ADD COLUMN IF NOT EXISTS derivado_aviso_at TIMESTAMPTZ`,
+    `ALTER TABLE productos ADD COLUMN IF NOT EXISTS reponer_aviso_at TIMESTAMPTZ`,
     // Lo que se le enseña al asistente desde el panel: "cuando escriban X, buscá Y"
     `CREATE TABLE IF NOT EXISTS ia_sinonimos (id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT 1, palabra VARCHAR(80) NOT NULL, equivale VARCHAR(120) NOT NULL, creado_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (tenant_id, palabra))`,
     `ALTER TABLE pedido_items ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(12,2)`,
@@ -4905,6 +4906,70 @@ app.post('/api/lista-precios', authPerm('productos'), async (req,res)=>{
     res.json(out);
   }catch(e){ fallo(res,e); }
 });
+// ── Reponer: qué se vende, cuánto queda, para cuántos días alcanza y cuánto pedir; con la demanda del chat ──
+function paresCategorias(lista){
+  return (Array.isArray(lista)?lista:[]).map(String).slice(0,80).map(x=>{ const i=x.indexOf('|'); return { sec:parseInt(x.slice(0,i),10), cat:x.slice(i+1) }; }).filter(x=>x.sec>0 && x.cat);
+}
+async function datosReposicion(tenantId, categorias, dias){
+  const pares=paresCategorias(categorias);
+  if(!pares.length) return [];
+  const params=[tenantId, String(dias)];
+  const cond=pares.map(x=>{ params.push(x.sec, x.cat); return `(p.seccion_id=$${params.length-1} AND p.categoria=$${params.length})`; });
+  const {rows}=await pool.query(`WITH v AS (
+      SELECT pi.producto_id, SUM(pi.cantidad)::int AS vendidos, COUNT(DISTINCT pe.id)::int AS ventas, MAX(pe.created_at) AS ultima
+      FROM pedido_items pi JOIN pedidos pe ON pe.id=pi.pedido_id
+      WHERE pe.tenant_id=$1 AND pe.tipo='pedido' AND COALESCE(pe.is_test,false)=false AND LOWER(COALESCE(pe.estado,'')) NOT IN ('cancelado','anulado','rechazado')
+        AND pe.created_at >= NOW() - ($2 || ' days')::interval AND pi.producto_id IS NOT NULL
+      GROUP BY pi.producto_id),
+    ch AS (
+      SELECT (e->>'id')::int AS id, COUNT(*)::int AS n FROM ia_consultas c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.productos)='array' THEN c.productos ELSE '[]'::jsonb END) e
+      WHERE c.tenant_id=$1 AND c.creado_at >= NOW() - ($2 || ' days')::interval AND (e->>'id') ~ '^[0-9]+$' AND (e->>'stock') ~ '^[0-9]+$' AND (e->>'stock')::int=0
+      GROUP BY 1)
+    SELECT p.id, p.nombre, p.modelo, p.marca, p.categoria, p.seccion_id, p.stock, p.stock_minimo, p.sku, p.costo_proveedor, p.precio_original, p.imagen, p.visible,
+      COALESCE(v.vendidos,0) AS vendidos, COALESCE(v.ventas,0) AS ventas, v.ultima, COALESCE(ch.n,0) AS consultas_sin_stock
+    FROM productos p LEFT JOIN v ON v.producto_id=p.id LEFT JOIN ch ON ch.id=p.id
+    WHERE p.tenant_id=$1 AND (${cond.join(' OR ')}) AND COALESCE(p.permitir_sin_stock,false)=false AND COALESCE(p.es_digital,false)=false
+    ORDER BY p.categoria, p.marca NULLS LAST, p.nombre LIMIT 3000`, params);
+  return rows.map(r=>({ ...r, stock:Number(r.stock)||0, stock_minimo:Number(r.stock_minimo)||0, costo:Number(r.precio_original)>0 ? Number(r.precio_original) : (Number(r.costo_proveedor)||0) }));
+}
+app.post('/api/reposicion', authPerm('productos'), async (req,res)=>{
+  try{
+    const b=req.body||{};
+    const dias=Math.min(180, Math.max(3, parseInt(b.dias,10)||30));
+    const productos=await datosReposicion(req.tenantId, b.categorias, dias);
+    // Lo que piden en el chat y no está en el catálogo (o no está habilitado)
+    let faltantes=[];
+    try{
+      const sin=await sinonimosIA(req.tenantId);
+      const {rows}=await pool.query(`SELECT consulta, tipo, creado_at FROM ia_consultas WHERE tenant_id=$1 AND (sin_resultados OR fuera_alcance) AND creado_at >= NOW() - ($2 || ' days')::interval ORDER BY id DESC LIMIT 5000`, [req.tenantId, String(dias)]);
+      const g=new Map();
+      for(const r of rows){ const tp=tipoIA(r.consulta, r.tipo), mod=modeloIA(r.consulta, sin); if(!mod) continue; const k=`${tp.k}|${mod}`; const x=g.get(k)||{ buscado:`${tp.lbl ? tp.lbl+' ' : ''}${mod}`.trim(), veces:0, ultima:r.creado_at }; x.veces++; g.set(k,x); }
+      faltantes=[...g.values()].sort((a,b)=>b.veces-a.veces).slice(0,30);
+    }catch(e){ /* sin datos del chat */ }
+    res.json({ dias, productos, faltantes });
+  }catch(e){ fallo(res,e); }
+});
+// Aviso en la campana cuando algo que se vende seguido está por terminarse (se revisa cada hora; un aviso por producto cada 3 días)
+async function avisosReposicion(){
+  try{
+    const {rows:ts}=await pool.query("SELECT tenant_id, clave, valor FROM configuracion WHERE clave IN ('reponer_alerta','reponer_alerta_dias','reponer_categorias')");
+    const porT={}; ts.forEach(r=>{ (porT[r.tenant_id] || (porT[r.tenant_id]={}))[r.clave]=r.valor; });
+    for(const [tid, c] of Object.entries(porT)){
+      if(c.reponer_alerta!=='true') continue;
+      let cats=[]; try{ cats=JSON.parse(c.reponer_categorias||'[]'); }catch(e){}
+      const limite=Math.min(60, Math.max(1, parseInt(c.reponer_alerta_dias,10)||5));
+      const prods=await datosReposicion(Number(tid), cats, 30);
+      for(const p of prods){
+        if(p.vendidos<2) continue;
+        const ritmo=p.vendidos/30, quedan=ritmo>0 ? p.stock/ritmo : 999;
+        if(quedan>=limite) continue;
+        const {rows:ok}=await pool.query("UPDATE productos SET reponer_aviso_at=NOW() WHERE id=$1 AND (reponer_aviso_at IS NULL OR reponer_aviso_at < NOW() - INTERVAL '3 days') RETURNING id", [p.id]);
+        if(!ok.length) continue;
+        await crearAviso(pool, Number(tid), { tipo:'reponer', titulo: p.stock<=0 ? `Sin stock: ${nombreProd(p)}` : `Reponer: ${nombreProd(p)}`, texto: p.stock<=0 ? `Se vendieron ${p.vendidos} en 30 días y ya no queda.` : `Quedan ${p.stock}; al ritmo de los últimos 30 días (${p.vendidos} vendidos) alcanza para ${quedan<1 ? 'menos de 1 día' : `${Math.floor(quedan)} ${Math.floor(quedan)===1?'día':'días'}`}.`, producto_id:p.id });
+      }
+    }
+  }catch(e){ console.log('[reponer] error:', e.message); }
+}
 // Carrito abandonado → recuperado cuando el cliente compra. Si se lo contactó, cuenta como recuperado por contacto.
 async function marcarCarritoComprado(tenantId, usuarioId, pedidos){
   if(!usuarioId || !pedidos || !pedidos.length) return;
@@ -5848,4 +5913,5 @@ app.use((err, req, res, next) => {
   if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) return res.status(400).json({ error: err.type === 'entity.too.large' ? 'Los datos enviados son demasiado grandes.' : 'Los datos enviados no tienen un formato válido.' });
   fallo(res, err);
 });
-migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); setTimeout(()=>vencerReservas().catch(()=>{}), 20000); setInterval(()=>{ vencerReservas().catch(()=>{}).then(()=>procesarApartados()).catch(e=>console.log('[apartados] error', e.message)); }, 60000); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
+migrate().then(()=>{ app.listen(PORT, ()=>console.log(`🚀 V4 running on ${PORT}`)); setTimeout(()=>vencerReservas().catch(()=>{}), 20000); setInterval(()=>{ vencerReservas().catch(()=>{}).then(()=>procesarApartados()).catch(e=>console.log('[apartados] error', e.message)); }, 60000);
+    setTimeout(()=>avisosReposicion(), 90000); setInterval(()=>avisosReposicion(), 3600000); tareasSeo().catch(e=>console.log('tareas SEO warn', e.message)); repararPresupuestosSinPrecio().catch(e=>console.log('reparar presupuestos warn', e.message)); setInterval(vigilarBot, Number(process.env.VIGILAR_BOT_MS) || 5*60*1000); if (process.env.HEALTHCHECK_URL) { pingExterno(); setInterval(pingExterno, 5*60*1000); } }).catch(e=>{ console.error('Migration failed', e); process.exit(1); });
