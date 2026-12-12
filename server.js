@@ -4910,27 +4910,43 @@ app.post('/api/lista-precios', authPerm('productos'), async (req,res)=>{
 function paresCategorias(lista){
   return (Array.isArray(lista)?lista:[]).map(String).slice(0,80).map(x=>{ const i=x.indexOf('|'); return { sec:parseInt(x.slice(0,i),10), cat:x.slice(i+1) }; }).filter(x=>x.sec>0 && x.cat);
 }
+const SQL_COBRADO_ARS = "pe.estado_pago IN ('pagado','senado') AND COALESCE(pe.moneda,'ARS')<>'USDT'";
+const SQL_COSTO_VENTA = "COALESCE(NULLIF(pi.costo_unitario,0), NULLIF(pc.precio_original,0), NULLIF(pc.costo_proveedor,0))";
 async function datosReposicion(tenantId, categorias, dias){
   const pares=paresCategorias(categorias);
   if(!pares.length) return [];
   const params=[tenantId, String(dias)];
   const cond=pares.map(x=>{ params.push(x.sec, x.cat); return `(p.seccion_id=$${params.length-1} AND p.categoria=$${params.length})`; });
   const {rows}=await pool.query(`WITH v AS (
-      SELECT pi.producto_id, SUM(pi.cantidad)::int AS vendidos, COUNT(DISTINCT pe.id)::int AS ventas, MAX(pe.created_at) AS ultima
-      FROM pedido_items pi JOIN pedidos pe ON pe.id=pi.pedido_id
+      SELECT pi.producto_id, SUM(pi.cantidad)::int AS vendidos, COUNT(DISTINCT pe.id)::int AS ventas, MAX(pe.created_at) AS ultima,
+        -- Plata: solo lo cobrado o señado en pesos (igual que Estadísticas). Costo = el guardado en la venta; si no hay, el actual del producto
+        COALESCE(SUM(pi.cantidad*pi.precio_unitario) FILTER (WHERE ${SQL_COBRADO_ARS}),0)::numeric AS facturado,
+        COALESCE(SUM(pi.cantidad*pi.precio_unitario) FILTER (WHERE ${SQL_COBRADO_ARS} AND ${SQL_COSTO_VENTA} IS NOT NULL),0)::numeric AS facturado_cc,
+        COALESCE(SUM(pi.cantidad*${SQL_COSTO_VENTA}) FILTER (WHERE ${SQL_COBRADO_ARS}),0)::numeric AS costo_vendido,
+        COALESCE(SUM(pi.cantidad) FILTER (WHERE ${SQL_COBRADO_ARS} AND ${SQL_COSTO_VENTA} IS NULL),0)::int AS unid_sin_costo,
+        COALESCE(SUM(pi.cantidad) FILTER (WHERE pe.estado_pago IN ('pagado','senado') AND pe.moneda='USDT'),0)::int AS unid_usdt
+      FROM pedido_items pi JOIN pedidos pe ON pe.id=pi.pedido_id LEFT JOIN productos pc ON pc.id=pi.producto_id AND pc.tenant_id=pe.tenant_id
       WHERE pe.tenant_id=$1 AND pe.tipo='pedido' AND COALESCE(pe.is_test,false)=false AND LOWER(COALESCE(pe.estado,'')) NOT IN ('cancelado','anulado','rechazado')
         AND pe.created_at >= NOW() - ($2 || ' days')::interval AND pi.producto_id IS NOT NULL
       GROUP BY pi.producto_id),
     ch AS (
       SELECT (e->>'id')::int AS id, COUNT(*)::int AS n FROM ia_consultas c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.productos)='array' THEN c.productos ELSE '[]'::jsonb END) e
       WHERE c.tenant_id=$1 AND c.creado_at >= NOW() - ($2 || ' days')::interval AND (e->>'id') ~ '^[0-9]+$' AND (e->>'stock') ~ '^[0-9]+$' AND (e->>'stock')::int=0
+      GROUP BY 1),
+    oc AS (
+      SELECT oi.producto_id, COALESCE(SUM(oi.cantidad*oi.costo_unitario),0)::numeric AS comprado, COALESCE(SUM(oi.cantidad*oi.costo_unitario) FILTER (WHERE NOT COALESCE(o.recibida,false)),0)::numeric AS comprado_pend
+      FROM orden_compra_items oi JOIN ordenes_compra o ON o.id=oi.orden_id
+      WHERE o.tenant_id=$1 AND o.created_at >= NOW() - ($2 || ' days')::interval AND oi.producto_id IS NOT NULL
       GROUP BY 1)
     SELECT p.id, p.nombre, p.modelo, p.marca, p.categoria, p.seccion_id, p.stock, p.stock_minimo, p.sku, p.costo_proveedor, p.precio_original, p.imagen, p.visible,
-      COALESCE(v.vendidos,0) AS vendidos, COALESCE(v.ventas,0) AS ventas, v.ultima, COALESCE(ch.n,0) AS consultas_sin_stock
-    FROM productos p LEFT JOIN v ON v.producto_id=p.id LEFT JOIN ch ON ch.id=p.id
+      COALESCE(v.vendidos,0) AS vendidos, COALESCE(v.ventas,0) AS ventas, v.ultima, COALESCE(ch.n,0) AS consultas_sin_stock,
+      COALESCE(v.facturado,0) AS facturado, COALESCE(v.facturado_cc,0) AS facturado_cc, COALESCE(v.costo_vendido,0) AS costo_vendido, COALESCE(v.unid_sin_costo,0) AS unid_sin_costo, COALESCE(v.unid_usdt,0) AS unid_usdt,
+      COALESCE(oc.comprado,0) AS comprado, COALESCE(oc.comprado_pend,0) AS comprado_pend
+    FROM productos p LEFT JOIN v ON v.producto_id=p.id LEFT JOIN ch ON ch.id=p.id LEFT JOIN oc ON oc.producto_id=p.id
     WHERE p.tenant_id=$1 AND (${cond.join(' OR ')}) AND COALESCE(p.permitir_sin_stock,false)=false AND COALESCE(p.es_digital,false)=false
     ORDER BY p.categoria, p.marca NULLS LAST, p.nombre LIMIT 3000`, params);
-  return rows.map(r=>({ ...r, stock:Number(r.stock)||0, stock_minimo:Number(r.stock_minimo)||0, costo:Number(r.precio_original)>0 ? Number(r.precio_original) : (Number(r.costo_proveedor)||0) }));
+  const N=(x)=>Math.round((Number(x)||0)*100)/100;
+  return rows.map(r=>({ ...r, stock:Number(r.stock)||0, stock_minimo:Number(r.stock_minimo)||0, facturado:N(r.facturado), facturado_cc:N(r.facturado_cc), costo_vendido:N(r.costo_vendido), comprado:N(r.comprado), comprado_pend:N(r.comprado_pend), costo:Number(r.precio_original)>0 ? Number(r.precio_original) : (Number(r.costo_proveedor)||0) }));
 }
 app.post('/api/reposicion', authPerm('productos'), async (req,res)=>{
   try{
