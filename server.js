@@ -148,6 +148,7 @@ if (!SECRET) {
 }
 const JWT_SECRET = SECRET || crypto.randomBytes(32).toString('hex');
 const { createCheckout, CheckoutError, cotizacionDolar, precioCliente, apartadosActivos } = require('./checkout');
+const Facturas = require('./facturas');
 const checkout = createCheckout(pool);
 
 // Datos de usuario que nunca deben salir hacia el navegador
@@ -4948,6 +4949,123 @@ async function datosReposicion(tenantId, categorias, dias){
   const N=(x)=>Math.round((Number(x)||0)*100)/100;
   return rows.map(r=>({ ...r, stock:Number(r.stock)||0, stock_minimo:Number(r.stock_minimo)||0, facturado:N(r.facturado), facturado_cc:N(r.facturado_cc), costo_vendido:N(r.costo_vendido), comprado:N(r.comprado), comprado_pend:N(r.comprado_pend), costo:Number(r.precio_original)>0 ? Number(r.precio_original) : (Number(r.costo_proveedor)||0) }));
 }
+// ── Factura del proveedor (PDF): leer los renglones, cruzarlos por código con los productos y cargar el stock ──
+// El código del proveedor va en el SKU como REP-<código>. Lo que no existe se crea; todo queda como orden de compra recibida.
+const skuRep = (c) => 'REP-' + String(c || '').trim().toUpperCase();
+async function facturaYaCargada(tenantId, numero){
+  if (!numero) return null;
+  const {rows} = await pool.query("SELECT id, created_at FROM ordenes_compra WHERE tenant_id=$1 AND notas LIKE $2 ORDER BY id DESC LIMIT 1", [tenantId, `%Factura ${numero}%`]);
+  return rows[0] || null;
+}
+app.post('/api/facturas-proveedor/leer', authPerm('productos'), async (req,res)=>{
+  try{
+    const b64 = String((req.body && req.body.archivo) || '').replace(/^data:[^,]*,/, '');
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length < 100 || buf.slice(0, 5).toString() !== '%PDF-') return res.status(400).json({error:'El archivo no es un PDF'});
+    if (buf.length > 8 * 1024 * 1024) return res.status(400).json({error:'El PDF es muy grande (máximo 8 MB)'});
+    let fac;
+    try { fac = Facturas.leerFactura(await Facturas.textoPdf(buf)); }
+    catch(e){ console.log('[factura] pdf:', e.message); return res.status(400).json({error:'No pude abrir el PDF'}); }
+    if (!fac.items.length) return res.status(400).json({error:'No encontré renglones de productos en este PDF. ¿Es una factura o nota de venta con columnas de código, cantidad, producto y precio?'});
+    const t = req.tenantId;
+    const codigos = [...new Set(fac.items.map(i => i.codigo).filter(Boolean).map(skuRep))];
+    const CAMPOS = 'id, nombre, modelo, marca, categoria, seccion_id, sku, stock, precio_original, precio_base, precio_eft, COALESCE(precio_manual,false) AS precio_manual, visible, COALESCE(usa_variantes,false) AS usa_variantes';
+    const {rows:hay} = await pool.query(`SELECT ${CAMPOS} FROM productos WHERE tenant_id=$1 AND upper(sku) = ANY($2::text[]) ORDER BY id`, [t, codigos]);
+    const {rows:secs} = await pool.query('SELECT id, nombre FROM secciones WHERE tenant_id=$1 ORDER BY orden, id', [t]);
+    // Sección de destino: donde están la mayoría de los que ya existen
+    const cuenta = {}; hay.forEach(p => { cuenta[p.seccion_id] = (cuenta[p.seccion_id] || 0) + 1; });
+    const secDef = Number(Object.entries(cuenta).sort((a, b) => b[1] - a[1])[0]?.[0]) || secs[0]?.id || null;
+    const porSku = {}; hay.forEach(p => { const k = String(p.sku).toUpperCase(); if (!porSku[k] || p.seccion_id === secDef) porSku[k] = p; });
+    // Productos ya cargados sin código del proveedor: se sugieren si el nombre se parece mucho
+    const {rows:sinCod} = await pool.query(`SELECT ${CAMPOS} FROM productos WHERE tenant_id=$1 AND COALESCE(sku,'') NOT ILIKE 'REP-%' AND COALESCE(sku,'') NOT LIKE 'RXZ-%' AND NOT COALESCE(usa_variantes,false) LIMIT 5000`, [t]);
+    const usados = new Set();
+    const items = fac.items.map((it, idx) => {
+      const p = it.codigo ? porSku[skuRep(it.codigo)] : null;
+      const sug = Facturas.nombreRepuesto(it.nombre);
+      let sugerido = null;
+      if (!p) {
+        let mejor = 0;
+        for (const q of sinCod) { if (usados.has(q.id)) continue; const v = Math.max(Facturas.parecido(sug.nombre, q.nombre), Facturas.parecido(it.nombre, q.nombre)); if (v > mejor) { mejor = v; sugerido = q; } }
+        if (mejor < 0.6) sugerido = null; else { usados.add(sugerido.id); sugerido = { ...sugerido, parecido: Math.round(mejor * 100) }; }
+      }
+      return { idx, codigo: it.codigo, cantidad: it.cantidad, costo: it.costo, subtotal: it.subtotal, nombre_factura: it.nombre, nombre: sug.nombre, marca: sug.marca, producto: p || null, sugerido };
+    });
+    const {rows:reglas} = await pool.query('SELECT categoria, margen_efectivo, recargo_transf, calculo, redondeo, redondeo_modo FROM categorias_meta WHERE tenant_id=$1 AND precio_auto=true', [t]);
+    const reglasMap = {}; reglas.forEach(r => { reglasMap[claveCatSrv(r.categoria)] = r; });
+    const {rows:cats} = await pool.query("SELECT seccion_id, categoria, COUNT(*)::int AS n FROM productos WHERE tenant_id=$1 AND COALESCE(categoria,'')<>'' GROUP BY 1,2 ORDER BY 1, 3 DESC", [t]);
+    const {rows:marcas} = await pool.query("SELECT DISTINCT marca FROM productos WHERE tenant_id=$1 AND COALESCE(marca,'')<>'' ORDER BY 1 LIMIT 300", [t]);
+    const ya = await facturaYaCargada(t, fac.numero);
+    res.json({ numero: fac.numero, fecha: fac.fecha, total: fac.total, proveedor: fac.proveedor, items, secciones: secs, seccion_defecto: secDef,
+      categorias: cats, reglas: reglasMap, marcas: marcas.map(m => m.marca), ya_cargada: ya });
+  }catch(e){ fallo(res,e); }
+});
+app.post('/api/facturas-proveedor/aplicar', authPerm('productos'), async (req,res)=>{
+  const t = req.tenantId;
+  const b = req.body || {};
+  const S = (v, n=300) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  const numero = S(b.numero, 40), fecha = S(b.fecha, 20), proveedor = S(b.proveedor, 120) || 'Proveedor';
+  const lista = (Array.isArray(b.items) ? b.items : []).slice(0, 500);
+  if (!lista.length) return res.status(400).json({error:'No hay renglones para cargar'});
+  if (!b.forzar) { const ya = await facturaYaCargada(t, numero).catch(() => null); if (ya) return res.status(409).json({error:`Esta factura ya se cargó (orden de compra #${ya.id})`, ya_cargada: ya}); }
+  const {rows:secs} = await pool.query('SELECT id FROM secciones WHERE tenant_id=$1', [t]);
+  const secOk = new Set(secs.map(x => x.id));
+  const client = await pool.connect();
+  const tocados = [], creados = [], reponer = [], ocultosSinPrecio = [], ordenItems = []; let unidades = 0, total = 0, ordenId = null;
+  try{
+    await client.query('BEGIN');
+    for (const it of lista) {
+      const cant = Math.trunc(Number(it.cantidad)); const costo = Math.round((Number(it.costo) || 0) * 100) / 100;
+      if (!(cant > 0 && cant <= 100000) || !(costo >= 0)) continue;
+      const codigo = S(it.codigo, 20);
+      let pid = parseInt(it.producto_id, 10) || null;
+      // Por las dudas: si alguien ya creó ese código mientras tanto, se usa ese producto
+      if (!pid && codigo && it.nuevo) { const {rows} = await client.query('SELECT id FROM productos WHERE tenant_id=$1 AND upper(sku)=$2 ORDER BY id LIMIT 1', [t, skuRep(codigo)]); if (rows[0]) pid = rows[0].id; }
+      if (pid) {
+        const {rows} = await client.query('SELECT id, nombre, sku, stock, visible, precio_base, costo_proveedor FROM productos WHERE id=$1 AND tenant_id=$2 FOR UPDATE', [pid, t]);
+        const p = rows[0]; if (!p) continue;
+        await client.query(`UPDATE productos SET stock=COALESCE(stock,0)+$1,
+            precio_original=CASE WHEN $2>0 THEN $2 ELSE precio_original END,
+            costo_proveedor=CASE WHEN $2>0 AND COALESCE(sku,'') NOT LIKE 'RXZ-%' THEN 0 ELSE costo_proveedor END,
+            sku=CASE WHEN COALESCE(sku,'')='' AND $3<>'' THEN $3 ELSE sku END,
+            visible=CASE WHEN $4 THEN true ELSE visible END
+          WHERE id=$5 AND tenant_id=$6`, [cant, costo, codigo ? skuRep(codigo) : '', !!b.mostrar_ocultos, pid, t]);
+        tocados.push({ id: pid, precio_antes: Number(p.precio_base) || 0 });
+        reponer.push(pid);
+        ordenItems.push({ pid, nombre: p.nombre, cant, costo });
+      } else if (it.nuevo) {
+        const n = it.nuevo; const sec = parseInt(n.seccion_id, 10);
+        if (!secOk.has(sec)) throw Object.assign(new Error('Elegí la tienda donde van los modelos nuevos'), { status: 400 });
+        const nombre = S(n.nombre, 250) || S(it.nombre_factura, 250); const categoria = S(n.categoria, 120);
+        if (!nombre || !categoria) throw Object.assign(new Error(`Falta el nombre o la categoría de "${S(it.nombre_factura, 80)}"`), { status: 400 });
+        const {rows} = await client.query(`INSERT INTO productos (tenant_id, seccion_id, categoria, modelo, nombre, marca, sku, precio_original, precio_base, stock, visible, moneda, tipo, imagen)
+          VALUES ($1,$2,$3,$4,$4,$5,$6,$7,0,$8,$9,'ARS','fisico','') RETURNING id`, [t, sec, categoria, nombre, S(n.marca, 120), codigo ? skuRep(codigo) : '', costo, cant, n.visible !== false]);
+        creados.push({ id: rows[0].id, visible: n.visible !== false });
+        ordenItems.push({ pid: rows[0].id, nombre, cant, costo });
+      } else continue;
+      unidades += cant; total += cant * costo;
+    }
+    if (!ordenItems.length) throw Object.assign(new Error('No quedó ningún renglón para cargar'), { status: 400 });
+    // Orden de compra recibida (suma en Reponer → Comprado a proveedores). La factura queda anotada para no cargarla dos veces.
+    const {rows:o} = await client.query('INSERT INTO ordenes_compra (proveedor,seccion_id,notas,total,estado,recibida,tenant_id) VALUES ($1,$2,$3,$4,$5,true,$6) RETURNING id',
+      [proveedor, parseInt(b.seccion_id, 10) || null, `Factura ${numero || 's/n'}${fecha ? ' del ' + fecha : ''}`, Math.round(total * 100) / 100, 'recibida', t]);
+    ordenId = o[0].id;
+    for (const x of ordenItems) await client.query('INSERT INTO orden_compra_items (orden_id,producto_id,nombre_producto,cantidad,costo_unitario,tenant_id) VALUES ($1,$2,$3,$4,$5,$6)', [ordenId, x.pid, x.nombre, x.cant, x.costo, t]);
+    await client.query('COMMIT');
+  }catch(e){ await client.query('ROLLBACK').catch(() => {}); client.release(); return e.status ? res.status(e.status).json({error:e.message}) : fallo(res,e); }
+  client.release();
+  try{
+    const ids = [...tocados.map(x => x.id), ...creados.map(x => x.id)];
+    await aplicarReglaPrecios(t, { ids });
+    const {rows:fin} = await pool.query('SELECT id, nombre, precio_base, visible FROM productos WHERE tenant_id=$1 AND id = ANY($2::int[])', [t, ids]);
+    const fm = {}; fin.forEach(p => { fm[p.id] = p; });
+    for (const x of tocados) { const nu = Number(fm[x.id]?.precio_base) || 0; if (nu && Math.abs(nu - x.precio_antes) > 0.009) await pool.query('INSERT INTO historial_precios (tenant_id,producto_id,precio_anterior,precio_nuevo,usuario) VALUES ($1,$2,$3,$4,$5)', [t, x.id, x.precio_antes, nu, (req.user.usuario||'') + ' (factura)']).catch(()=>{}); }
+    // Un modelo nuevo sin precio (su categoría no calcula precio desde el costo) no se muestra en la web
+    for (const c of creados) if (c.visible && !(Number(fm[c.id]?.precio_base) > 0)) { await pool.query('UPDATE productos SET visible=false WHERE id=$1 AND tenant_id=$2', [c.id, t]); ocultosSinPrecio.push(fm[c.id]?.nombre || ''); }
+    // Lista de espera: con stock nuevo, el primero que esperaba queda con prioridad y se le avisa
+    for (const id of reponer) procesarEspera(t, id).catch(e => console.log('[factura] espera:', e.message));
+    res.json({ ok: true, actualizados: tocados.length, creados: creados.length, unidades, total: Math.round(total), orden_id: ordenId, ocultos_sin_precio: ocultosSinPrecio });
+  }catch(e){ fallo(res,e); }
+});
 app.post('/api/reposicion', authPerm('productos'), async (req,res)=>{
   try{
     const b=req.body||{};
